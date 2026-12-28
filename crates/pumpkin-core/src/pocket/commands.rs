@@ -117,19 +117,20 @@ impl CommandExecutor for SpawnExecutor {
         let Some(player) = context.source.as_player() else {
             return Ok(0);
         };
-        let info = context.server().level_info.load();
-        let pos = Vector3::new(
-            f64::from(info.spawn_x) + 0.5,
-            f64::from(info.spawn_y) + 1.0,
-            f64::from(info.spawn_z) + 0.5,
+        let (pos, yaw) = POCKET.sky_portal.spawn_destination();
+        let world = player.world();
+        player
+            .living_entity
+            .entity
+            .teleport(pos, Some(yaw), Some(0.0), &world);
+        world.play_sound_raw(
+            pumpkin_data::sound::Sound::BlockAmethystBlockChime as u16,
+            pumpkin_data::sound::SoundCategory::Blocks,
+            &pos,
+            1.0,
+            1.2,
         );
-        player.living_entity.entity.teleport(
-            pos,
-            Some(info.spawn_yaw),
-            Some(info.spawn_pitch),
-            &player.world(),
-        );
-        player.send_system_message(&TextComponent::text("§aTeleported to spawn."));
+        player.send_system_message(&TextComponent::text("§bTeleported to Sky Spawn."));
         Ok(1)
     }
 }
@@ -631,6 +632,127 @@ impl CommandExecutor for Skin3dSetExecutor {
     }
 }
 
+struct SkyPortalInfoExecutor;
+impl CommandExecutor for SkyPortalInfoExecutor {
+    fn execute(&self, context: &CommandContext) -> CommandExecutorResult {
+        context
+            .source
+            .send_feedback(TextComponent::text(POCKET.sky_portal.info_summary()), false);
+        Ok(1)
+    }
+}
+
+struct SkyPortalSetSkyExecutor;
+impl CommandExecutor for SkyPortalSetSkyExecutor {
+    fn execute(&self, context: &CommandContext) -> CommandExecutorResult {
+        let Some(player) = context.source.as_player() else {
+            context
+                .source
+                .send_feedback(TextComponent::text("§cOnly players can run /skyportal setsky."), false);
+            return Ok(0);
+        };
+        let pos = player.living_entity.entity.pos.load();
+        let yaw = player.living_entity.entity.yaw.load();
+        match POCKET.sky_portal.set_sky_here(pos, yaw) {
+            Ok(msg) => {
+                player.send_system_message(&TextComponent::text(format!("§a{msg}")));
+                Ok(1)
+            }
+            Err(e) => {
+                player.send_system_message(&TextComponent::text(format!("§c{e}")));
+                Ok(0)
+            }
+        }
+    }
+}
+
+struct SkyPortalSetExitExecutor;
+impl CommandExecutor for SkyPortalSetExitExecutor {
+    fn execute(&self, context: &CommandContext) -> CommandExecutorResult {
+        let Some(player) = context.source.as_player() else {
+            context
+                .source
+                .send_feedback(TextComponent::text("§cOnly players can run /skyportal setexit."), false);
+            return Ok(0);
+        };
+        let pos = player.living_entity.entity.pos.load();
+        let yaw = player.living_entity.entity.yaw.load();
+        match POCKET.sky_portal.set_exit_here(pos, yaw) {
+            Ok(msg) => {
+                player.send_system_message(&TextComponent::text(format!("§a{msg}")));
+                Ok(1)
+            }
+            Err(e) => {
+                player.send_system_message(&TextComponent::text(format!("§c{e}")));
+                Ok(0)
+            }
+        }
+    }
+}
+
+struct SkyPortalSetNpcExecutor;
+impl CommandExecutor for SkyPortalSetNpcExecutor {
+    fn execute(&self, context: &CommandContext) -> CommandExecutorResult {
+        let Some(player) = context.source.as_player() else {
+            context
+                .source
+                .send_feedback(TextComponent::text("§cOnly players can run /skyportal setnpc."), false);
+            return Ok(0);
+        };
+        let pos = player.living_entity.entity.pos.load();
+        let yaw = player.living_entity.entity.yaw.load();
+        match POCKET.sky_portal.set_npc_here(context.server(), pos, yaw) {
+            Ok(msg) => {
+                player.send_system_message(&TextComponent::text(format!("§a{msg}")));
+                Ok(1)
+            }
+            Err(e) => {
+                player.send_system_message(&TextComponent::text(format!("§c{e}")));
+                Ok(0)
+            }
+        }
+    }
+}
+
+struct SkyPortalRadiusExecutor;
+impl CommandExecutor for SkyPortalRadiusExecutor {
+    fn execute(&self, context: &CommandContext) -> CommandExecutorResult {
+        let raw = StringArgumentType::get(context, "blocks").unwrap_or("");
+        let Ok(radius) = raw.parse::<i32>() else {
+            context
+                .source
+                .send_feedback(TextComponent::text("§cUsage: /skyportal radius <5..48>"), false);
+            return Ok(0);
+        };
+        match POCKET.sky_portal.set_radius(radius) {
+            Ok(msg) => {
+                context
+                    .source
+                    .send_feedback(TextComponent::text(format!("§a{msg}")), true);
+                Ok(1)
+            }
+            Err(e) => {
+                context
+                    .source
+                    .send_feedback(TextComponent::text(format!("§c{e}")), false);
+                Ok(0)
+            }
+        }
+    }
+}
+
+struct SkyPortalReloadExecutor;
+impl CommandExecutor for SkyPortalReloadExecutor {
+    fn execute(&self, context: &CommandContext) -> CommandExecutorResult {
+        POCKET.sky_portal.reload();
+        context.source.send_feedback(
+            TextComponent::text("§aReloaded data/sky_portal.json!"),
+            true,
+        );
+        Ok(1)
+    }
+}
+
 pub fn register(dispatcher: &mut CommandDispatcher, registry: &PermissionRegistry) {
     for (perm, desc, def) in [
         (
@@ -661,6 +783,11 @@ pub fn register(dispatcher: &mut CommandDispatcher, registry: &PermissionRegistr
         (
             "pumpkinpocket:command.admin",
             "PumpkinPocket admin controls",
+            PermissionDefault::Op(PermissionLvl::Three),
+        ),
+        (
+            "pumpkinpocket:command.skyportal",
+            "Manage Sky Spawn two-way portal, exit safe zone, and guide NPC",
             PermissionDefault::Op(PermissionLvl::Three),
         ),
     ] {
@@ -739,6 +866,22 @@ pub fn register(dispatcher: &mut CommandDispatcher, registry: &PermissionRegistr
             )
             .then(
                 argument("model_id", StringArgumentType::SingleWord).executes(Skin3dExecutor),
+            ),
+    );
+    dispatcher.register(
+        command("skyportal", "Manage Sky Spawn portal, Survival Exit, safe zone & guide NPC.")
+            .requires("pumpkinpocket:command.skyportal")
+            .executes(SkyPortalInfoExecutor)
+            .then(literal("info").executes(SkyPortalInfoExecutor))
+            .then(literal("setsky").executes(SkyPortalSetSkyExecutor))
+            .then(literal("setexit").executes(SkyPortalSetExitExecutor))
+            .then(literal("setnpc").executes(SkyPortalSetNpcExecutor))
+            .then(literal("reload").executes(SkyPortalReloadExecutor))
+            .then(
+                literal("radius").then(
+                    argument("blocks", StringArgumentType::SingleWord)
+                        .executes(SkyPortalRadiusExecutor),
+                ),
             ),
     );
 }

@@ -2019,6 +2019,7 @@ impl Server {
             self.flush_pending_block_updates();
             Self::resume_player_flushes(&suspended);
             crate::pocket::POCKET.models.sync_npc_tags(self);
+            crate::pocket::POCKET.sky_portal.tick_portals(self);
         });
     }
 

@@ -12,6 +12,7 @@ pub mod multiversion;
 pub mod pregen;
 pub mod security;
 pub mod skin;
+pub mod sky_portal;
 pub mod smp;
 pub mod voice;
 
@@ -26,6 +27,7 @@ use self::model3d::ModelStore;
 use self::pregen::PregenController;
 use self::security::SecurityManager;
 use self::skin::SkinStore;
+use self::sky_portal::SkyPortalManager;
 use self::smp::SmpManager;
 
 const CONFIG_PATH: &str = "pumpkinpocket.json";
@@ -35,6 +37,7 @@ pub struct PocketRuntime {
     pub security: SecurityManager,
     pub skins: SkinStore,
     pub models: ModelStore,
+    pub sky_portal: SkyPortalManager,
     pub smp: SmpManager,
     pub events: EventRuntime,
     pub features: FeatureRuntime,
@@ -60,6 +63,10 @@ impl PocketRuntime {
                 "data/models_db.json",
                 "data/models_fallback.json",
                 "data/models_fallback_skins.json",
+            ),
+            sky_portal: SkyPortalManager::load(
+                "data/sky_portal.json",
+                "data/sky_portal_visited.json",
             ),
             smp: SmpManager::load("pocket-homes.json", "pocket-claims.json"),
             events: EventRuntime::new(events_dir),
@@ -93,6 +100,7 @@ impl PocketRuntime {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = cfg.clone();
         self.events.reload_from_disk();
         self.features.reload_all();
+        self.sky_portal.reload();
         cfg
     }
 

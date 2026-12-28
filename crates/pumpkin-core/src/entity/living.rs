@@ -4891,6 +4891,35 @@ impl LivingEntity {
         {
             return false;
         }
+        // Cancel PvP inside the Survival Exit Portal Safe Zone or Sky Island Spawn.
+        if let Some(victim_player) = caller.get_player()
+            && let Some(attacker_player) = cause.or(source).and_then(EntityBase::get_player)
+            && victim_player.gameprofile.id != attacker_player.gameprofile.id
+        {
+            let dmg_world = self.entity.world.load();
+            if dmg_world.dimension.minecraft_name == "minecraft:overworld" {
+                let vp = self.entity.pos.load();
+                let ap = attacker_player.living_entity.entity.pos.load();
+                let protected = crate::pocket::POCKET
+                    .sky_portal
+                    .is_in_exit_safezone(vp.x.floor() as i32, vp.z.floor() as i32)
+                    || crate::pocket::POCKET
+                        .sky_portal
+                        .is_in_exit_safezone(ap.x.floor() as i32, ap.z.floor() as i32)
+                    || crate::pocket::POCKET
+                        .sky_portal
+                        .is_in_sky_spawn_safezone(vp.x.floor() as i32, vp.z.floor() as i32)
+                    || crate::pocket::POCKET
+                        .sky_portal
+                        .is_in_sky_spawn_safezone(ap.x.floor() as i32, ap.z.floor() as i32);
+                if protected {
+                    attacker_player.send_system_message(&TextComponent::text(
+                        "§ePvP is disabled in the Portal Safe Zone!",
+                    ));
+                    return false;
+                }
+            }
+        }
         let Some(mut amount) =
             self.fire_damage_events(amount, damage_type, position, source, cause)
         else {

@@ -1178,6 +1178,13 @@ impl World {
 
     #[must_use]
     pub fn is_pos_in_spawn_protection(&self, position: &BlockPos) -> bool {
+        if self.dimension.minecraft_name == "minecraft:overworld"
+            && crate::pocket::POCKET
+                .sky_portal
+                .is_in_exit_safezone(position.0.x, position.0.z)
+        {
+            return true;
+        }
         let level_info = self.level_info.load();
         if level_info.spawn_dimension != self.dimension.minecraft_name {
             return false;
