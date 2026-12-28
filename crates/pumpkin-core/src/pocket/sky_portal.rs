@@ -21,6 +21,7 @@ use pumpkin_util::text::TextComponent;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::entity::EntityBase;
 use crate::entity::decoration::mannequin::MannequinEntity;
 use crate::entity::player::TitleMode;
 use crate::entity::r#type::from_type;
@@ -364,11 +365,12 @@ impl SkyPortalManager {
             if cfg.sky_portal.contains(pos) {
                 self.record_cooldown(pid, now);
                 let arr = cfg.survival_exit.arrival_pos();
-                player.living_entity.entity.teleport(
+                EntityBase::teleport(
+                    player.as_ref(),
                     arr,
                     Some(cfg.survival_exit.arrival_yaw),
                     Some(0.0),
-                    &world,
+                    world.clone(),
                 );
                 world.play_sound_raw(
                     Sound::BlockAmethystBlockChime as u16,
@@ -446,11 +448,12 @@ impl SkyPortalManager {
             } else if cfg.survival_exit.contains(pos) {
                 self.record_cooldown(pid, now);
                 let arr = cfg.sky_portal.arrival_pos();
-                player.living_entity.entity.teleport(
+                EntityBase::teleport(
+                    player.as_ref(),
                     arr,
                     Some(cfg.sky_portal.arrival_yaw),
                     Some(0.0),
-                    &world,
+                    world.clone(),
                 );
                 world.play_sound_raw(
                     Sound::BlockAmethystBlockChime as u16,

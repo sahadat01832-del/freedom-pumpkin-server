@@ -10,6 +10,7 @@ use crate::command::argument_types::core::string::StringArgumentType;
 use crate::command::context::command_context::CommandContext;
 use crate::command::node::dispatcher::CommandDispatcher;
 use crate::command::node::{CommandExecutor, CommandExecutorResult};
+use crate::entity::EntityBase;
 use crate::pocket::POCKET;
 use crate::pocket::security::PinCheckOutcome;
 use crate::pocket::smp::SavedHome;
@@ -119,10 +120,7 @@ impl CommandExecutor for SpawnExecutor {
         };
         let (pos, yaw) = POCKET.sky_portal.spawn_destination();
         let world = player.world();
-        player
-            .living_entity
-            .entity
-            .teleport(pos, Some(yaw), Some(0.0), &world);
+        EntityBase::teleport(player.as_ref(), pos, Some(yaw), Some(0.0), world.clone());
         world.play_sound_raw(
             pumpkin_data::sound::Sound::BlockAmethystBlockChime as u16,
             pumpkin_data::sound::SoundCategory::Blocks,
@@ -183,11 +181,12 @@ impl CommandExecutor for HomeExecutor {
             ));
             return Ok(0);
         };
-        player.living_entity.entity.teleport(
+        EntityBase::teleport(
+            player.as_ref(),
             Vector3::new(h.x, h.y, h.z),
             Some(h.yaw),
             Some(h.pitch),
-            &player.world(),
+            player.world(),
         );
         player.send_system_message(&TextComponent::text("§aTeleported home!"));
         Ok(1)
@@ -244,10 +243,7 @@ impl CommandExecutor for TpAcceptExecutor {
             return Ok(0);
         };
         let pos = target.living_entity.entity.pos.load();
-        requester
-            .living_entity
-            .entity
-            .teleport(pos, None, None, &target.world());
+        EntityBase::teleport(requester.as_ref(), pos, None, None, target.world());
         requester.send_system_message(&TextComponent::text(format!(
             "§aTeleported to {}.",
             target.gameprofile.name
