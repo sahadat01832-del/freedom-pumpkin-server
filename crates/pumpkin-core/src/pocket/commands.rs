@@ -397,7 +397,7 @@ impl CommandExecutor for SkinSetExecutor {
         )));
         let server = context.server().clone();
         let player_arc = player.clone();
-        server.spawn_task(async move {
+        context.server().spawn_task(async move {
             match crate::pocket::skin::fetch_mojang_skin(&target).await {
                 Ok(entry) => {
                     let display = entry.source_name.clone();
@@ -433,7 +433,7 @@ impl CommandExecutor for SkinClearExecutor {
         crate::pocket::skin::SkinStore::apply_live_properties(&player, None);
         let server = context.server().clone();
         let player_arc = player.clone();
-        server.spawn_task(async move {
+        context.server().spawn_task(async move {
             crate::pocket::skin::refresh_online_player_skin(&server, &player_arc).await;
             let msg = if removed {
                 "§aCustom skin cleared. Restored default skin."
