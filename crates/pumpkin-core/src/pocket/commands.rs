@@ -1,0 +1,532 @@
+//! Native lightweight SMP, security PIN, and admin `/pocket` commands.
+
+use pumpkin_util::PermissionLvl;
+use pumpkin_util::math::vector3::Vector3;
+use pumpkin_util::permission::{Permission, PermissionDefault, PermissionRegistry};
+use pumpkin_util::text::TextComponent;
+
+use crate::command::argument_builder::{ArgumentBuilder, argument, command, literal};
+use crate::command::argument_types::core::string::StringArgumentType;
+use crate::command::context::command_context::CommandContext;
+use crate::command::node::dispatcher::CommandDispatcher;
+use crate::command::node::{CommandExecutor, CommandExecutorResult};
+use crate::pocket::POCKET;
+use crate::pocket::security::PinCheckOutcome;
+use crate::pocket::smp::SavedHome;
+
+struct PinSetExecutor;
+impl CommandExecutor for PinSetExecutor {
+    fn execute(&self, context: &CommandContext) -> CommandExecutorResult {
+        let Some(player) = context.source.as_player() else {
+            context
+                .source
+                .send_feedback(TextComponent::text("Only players can use /pin."), false);
+            return Ok(0);
+        };
+        let pin = StringArgumentType::get(context, "code").unwrap_or("");
+        let ip = player.client.address().ip();
+        let uuid = player.gameprofile.id;
+        let name = player.gameprofile.name.clone();
+        let cfg = POCKET.cfg();
+
+        if POCKET.security.has_pin(&name) {
+            match POCKET.security.verify_pin(
+                uuid,
+                &name,
+                ip,
+                pin,
+                cfg.pin_max_failures,
+                cfg.pin_temp_ban_secs,
+            ) {
+                Ok(()) => {
+                    player.send_system_message(&TextComponent::text(
+                        "§aPIN verified! This IP is now trusted.",
+                    ));
+                    Ok(1)
+                }
+                Err(PinCheckOutcome::RateLimitedBan { seconds }) => {
+                    player.ban_ip_explicit(
+                        context.server(),
+                        Some(TextComponent::text("Too many wrong PIN attempts.")),
+                        Some("PumpkinPocket PIN".into()),
+                        Some(
+                            time::OffsetDateTime::now_utc()
+                                + time::Duration::seconds(seconds as i64),
+                        ),
+                        true,
+                        true,
+                    );
+                    Ok(0)
+                }
+                Err(_) => {
+                    player.send_system_message(&TextComponent::text("§cWrong PIN. Try again."));
+                    Ok(0)
+                }
+            }
+        } else {
+            match POCKET.security.set_pin(uuid, &name, ip, pin) {
+                Ok(()) => {
+                    player.send_system_message(&TextComponent::text(
+                        "§aPIN set! New IPs will be asked for your 4-digit PIN.",
+                    ));
+                    Ok(1)
+                }
+                Err(msg) => {
+                    player.send_system_message(&TextComponent::text(format!("§c{msg}")));
+                    Ok(0)
+                }
+            }
+        }
+    }
+}
+
+struct PinOffExecutor;
+impl CommandExecutor for PinOffExecutor {
+    fn execute(&self, context: &CommandContext) -> CommandExecutorResult {
+        let Some(player) = context.source.as_player() else {
+            return Ok(0);
+        };
+        let pin = StringArgumentType::get(context, "current").unwrap_or("");
+        match POCKET
+            .security
+            .remove_pin(player.gameprofile.id, &player.gameprofile.name, pin)
+        {
+            Ok(()) => {
+                player.send_system_message(&TextComponent::text(
+                    "§aPIN removed. Your account now has no IP lock.",
+                ));
+                Ok(1)
+            }
+            Err(msg) => {
+                player.send_system_message(&TextComponent::text(format!("§c{msg}")));
+                Ok(0)
+            }
+        }
+    }
+}
+
+struct SpawnExecutor;
+impl CommandExecutor for SpawnExecutor {
+    fn execute(&self, context: &CommandContext) -> CommandExecutorResult {
+        if !POCKET.cfg().smp_spawn_enabled {
+            context
+                .source
+                .send_feedback(TextComponent::text("§c/spawn is currently disabled."), false);
+            return Ok(0);
+        }
+        let Some(player) = context.source.as_player() else {
+            return Ok(0);
+        };
+        let info = context.server().level_info.load();
+        let pos = Vector3::new(
+            f64::from(info.spawn_x) + 0.5,
+            f64::from(info.spawn_y) + 1.0,
+            f64::from(info.spawn_z) + 0.5,
+        );
+        player.living_entity.entity.teleport(
+            pos,
+            Some(info.spawn_yaw),
+            Some(info.spawn_pitch),
+            &player.world(),
+        );
+        player.send_system_message(&TextComponent::text("§aTeleported to spawn."));
+        Ok(1)
+    }
+}
+
+struct SetHomeExecutor;
+impl CommandExecutor for SetHomeExecutor {
+    fn execute(&self, context: &CommandContext) -> CommandExecutorResult {
+        if !POCKET.cfg().smp_home_enabled {
+            context
+                .source
+                .send_feedback(TextComponent::text("§c/sethome is currently disabled."), false);
+            return Ok(0);
+        }
+        let Some(player) = context.source.as_player() else {
+            return Ok(0);
+        };
+        let pos = player.living_entity.entity.pos.load();
+        let yaw = player.living_entity.entity.yaw.load();
+        let pitch = player.living_entity.entity.pitch.load();
+        POCKET.smp.set_home(
+            &player.gameprofile.name,
+            SavedHome {
+                x: pos.x,
+                y: pos.y,
+                z: pos.z,
+                yaw,
+                pitch,
+            },
+        );
+        player.send_system_message(&TextComponent::text("§aHome saved!"));
+        Ok(1)
+    }
+}
+
+struct HomeExecutor;
+impl CommandExecutor for HomeExecutor {
+    fn execute(&self, context: &CommandContext) -> CommandExecutorResult {
+        if !POCKET.cfg().smp_home_enabled {
+            context
+                .source
+                .send_feedback(TextComponent::text("§c/home is currently disabled."), false);
+            return Ok(0);
+        }
+        let Some(player) = context.source.as_player() else {
+            return Ok(0);
+        };
+        let Some(h) = POCKET.smp.get_home(&player.gameprofile.name) else {
+            player.send_system_message(&TextComponent::text(
+                "§eNo home set yet. Run /sethome first.",
+            ));
+            return Ok(0);
+        };
+        player.living_entity.entity.teleport(
+            Vector3::new(h.x, h.y, h.z),
+            Some(h.yaw),
+            Some(h.pitch),
+            &player.world(),
+        );
+        player.send_system_message(&TextComponent::text("§aTeleported home!"));
+        Ok(1)
+    }
+}
+
+struct TpaExecutor;
+impl CommandExecutor for TpaExecutor {
+    fn execute(&self, context: &CommandContext) -> CommandExecutorResult {
+        if !POCKET.cfg().smp_tpa_enabled {
+            context
+                .source
+                .send_feedback(TextComponent::text("§c/tpa is currently disabled."), false);
+            return Ok(0);
+        }
+        let Some(player) = context.source.as_player() else {
+            return Ok(0);
+        };
+        let target_name = StringArgumentType::get(context, "player").unwrap_or("");
+        let Some(target) = context.server().get_player_by_name(target_name) else {
+            player.send_system_message(&TextComponent::text("§cPlayer not found."));
+            return Ok(0);
+        };
+        POCKET
+            .smp
+            .add_tpa(&player.gameprofile.name, &target.gameprofile.name);
+        player.send_system_message(&TextComponent::text(format!(
+            "§aTPA sent to {}.",
+            target.gameprofile.name
+        )));
+        target.send_system_message(&TextComponent::text(format!(
+            "§e{} wants to teleport to you. Run /tpaccept to accept.",
+            player.gameprofile.name
+        )));
+        Ok(1)
+    }
+}
+
+struct TpAcceptExecutor;
+impl CommandExecutor for TpAcceptExecutor {
+    fn execute(&self, context: &CommandContext) -> CommandExecutorResult {
+        if !POCKET.cfg().smp_tpa_enabled {
+            return Ok(0);
+        }
+        let Some(target) = context.source.as_player() else {
+            return Ok(0);
+        };
+        let Some(req_name) = POCKET.smp.take_tpa(&target.gameprofile.name) else {
+            target.send_system_message(&TextComponent::text("§eNo pending TPA request."));
+            return Ok(0);
+        };
+        let Some(requester) = context.server().get_player_by_name(&req_name) else {
+            target.send_system_message(&TextComponent::text("§cRequester is offline."));
+            return Ok(0);
+        };
+        let pos = target.living_entity.entity.pos.load();
+        requester
+            .living_entity
+            .entity
+            .teleport(pos, None, None, &target.world());
+        requester.send_system_message(&TextComponent::text(format!(
+            "§aTeleported to {}.",
+            target.gameprofile.name
+        )));
+        target.send_system_message(&TextComponent::text(format!(
+            "§aAccepted TPA from {}.",
+            requester.gameprofile.name
+        )));
+        Ok(1)
+    }
+}
+
+struct ClaimExecutor;
+impl CommandExecutor for ClaimExecutor {
+    fn execute(&self, context: &CommandContext) -> CommandExecutorResult {
+        let cfg = POCKET.cfg();
+        if !cfg.smp_claim_enabled {
+            context
+                .source
+                .send_feedback(TextComponent::text("§c/claim is currently disabled."), false);
+            return Ok(0);
+        }
+        let Some(player) = context.source.as_player() else {
+            return Ok(0);
+        };
+        let pos = player.living_entity.entity.pos.load();
+        match POCKET.smp.claim(
+            &player.gameprofile.name,
+            pos.x as i32,
+            pos.z as i32,
+            cfg.smp_claim_radius,
+        ) {
+            Ok(()) => {
+                player.send_system_message(&TextComponent::text(format!(
+                    "§aClaimed ±{} blocks around you!",
+                    cfg.smp_claim_radius
+                )));
+                Ok(1)
+            }
+            Err(e) => {
+                player.send_system_message(&TextComponent::text(format!("§c{e}")));
+                Ok(0)
+            }
+        }
+    }
+}
+
+struct UnclaimExecutor;
+impl CommandExecutor for UnclaimExecutor {
+    fn execute(&self, context: &CommandContext) -> CommandExecutorResult {
+        let Some(player) = context.source.as_player() else {
+            return Ok(0);
+        };
+        if POCKET.smp.unclaim(&player.gameprofile.name) {
+            player.send_system_message(&TextComponent::text("§aLand claim removed."));
+            Ok(1)
+        } else {
+            player.send_system_message(&TextComponent::text("§eYou have no active claim."));
+            Ok(0)
+        }
+    }
+}
+
+struct PocketAdminExecutor;
+impl CommandExecutor for PocketAdminExecutor {
+    fn execute(&self, context: &CommandContext) -> CommandExecutorResult {
+        let sub = StringArgumentType::get(context, "action").unwrap_or("status");
+        match sub {
+            "reload" => {
+                POCKET.reload_config();
+                context.source.send_feedback(
+                    TextComponent::text("§aReloaded pumpkinpocket.json & events."),
+                    true,
+                );
+            }
+            "pregen" => {
+                let cfg = POCKET.cfg();
+                let radius = cfg.pregen_radius;
+                let world = context.server().find_respawn_dimension();
+                let world_dir = world
+                    .level
+                    .level_folder
+                    .root_folder
+                    .to_string_lossy()
+                    .to_string();
+                let params = crate::pocket::pregen::PregenParams {
+                    dimension: cfg.pregen_dimension,
+                    center_x: cfg.pregen_center_x,
+                    center_z: cfg.pregen_center_z,
+                    radius_blocks: radius,
+                    rate_chunks_per_sec: cfg.pregen_rate_chunks_per_sec,
+                    auto_pause_temp_enabled: cfg.pregen_auto_pause_temp_enabled,
+                    auto_pause_temp_c: cfg.pregen_auto_pause_temp_c,
+                    auto_pause_players: cfg.pregen_auto_pause_players,
+                };
+                match POCKET.pregen.start_world_pregen(world, world_dir, params, false) {
+                    Ok(st) => context.source.send_feedback(
+                        TextComponent::text(format!(
+                            "§aPre-gen started (±{} blocks, {} chunks).",
+                            st.radius_blocks, st.total_chunks
+                        )),
+                        true,
+                    ),
+                    Err(e) => context
+                        .source
+                        .send_feedback(TextComponent::text(format!("§c{e}")), false),
+                }
+            }
+            _ => {
+                let st = POCKET.pregen.status();
+                let msg = format!(
+                    "PumpkinPocket TPS={:.1} MSPT={:.1}ms RSS={}MB Free={}MB Events={} Pregen={:.1}%",
+                    POCKET.current_tps(),
+                    POCKET.current_mspt(),
+                    crate::pocket::read_self_rss_mb(),
+                    crate::pocket::read_system_mem_available_mb(),
+                    POCKET.events.list_active().len(),
+                    st.percent
+                );
+                context.source.send_feedback(TextComponent::text(msg), false);
+            }
+        }
+        Ok(1)
+    }
+}
+
+struct SkinSetExecutor;
+impl CommandExecutor for SkinSetExecutor {
+    fn execute(&self, context: &CommandContext) -> CommandExecutorResult {
+        let Some(player) = context.source.as_player() else {
+            context
+                .source
+                .send_feedback(TextComponent::text("Only players can use /skin."), false);
+            return Ok(0);
+        };
+        let target = StringArgumentType::get(context, "username")
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if !crate::pocket::skin::is_valid_mc_username(&target) {
+            player.send_system_message(&TextComponent::text(
+                "§cUsage: /skin <username> or /skin clear",
+            ));
+            return Ok(0);
+        }
+        player.send_system_message(&TextComponent::text(format!(
+            "§eFetching skin for §f{target}§e..."
+        )));
+        let server = context.server().clone();
+        let player_arc = player.clone();
+        server.spawn_task(async move {
+            match crate::pocket::skin::fetch_mojang_skin(&target).await {
+                Ok(entry) => {
+                    let display = entry.source_name.clone();
+                    POCKET.skins.set(&player_arc.gameprofile.name, entry.clone());
+                    crate::pocket::skin::SkinStore::apply_live_properties(
+                        &player_arc,
+                        Some(&entry),
+                    );
+                    crate::pocket::skin::refresh_online_player_skin(&server, &player_arc).await;
+                    player_arc.send_system_message(&TextComponent::text(format!(
+                        "§aSkin updated to §f{display}§a!"
+                    )));
+                }
+                Err(err) => {
+                    player_arc.send_system_message(&TextComponent::text(format!("§c{err}")));
+                }
+            }
+        });
+        Ok(1)
+    }
+}
+
+struct SkinClearExecutor;
+impl CommandExecutor for SkinClearExecutor {
+    fn execute(&self, context: &CommandContext) -> CommandExecutorResult {
+        let Some(player) = context.source.as_player() else {
+            context
+                .source
+                .send_feedback(TextComponent::text("Only players can use /skin clear."), false);
+            return Ok(0);
+        };
+        let removed = POCKET.skins.clear(&player.gameprofile.name);
+        crate::pocket::skin::SkinStore::apply_live_properties(&player, None);
+        let server = context.server().clone();
+        let player_arc = player.clone();
+        server.spawn_task(async move {
+            crate::pocket::skin::refresh_online_player_skin(&server, &player_arc).await;
+            let msg = if removed {
+                "§aCustom skin cleared. Restored default skin."
+            } else {
+                "§7No custom skin override was set."
+            };
+            player_arc.send_system_message(&TextComponent::text(msg));
+        });
+        Ok(1)
+    }
+}
+
+pub fn register(dispatcher: &mut CommandDispatcher, registry: &PermissionRegistry) {
+    for (perm, desc, def) in [
+        (
+            "pumpkinpocket:command.pin",
+            "Optional account PIN protection",
+            PermissionDefault::Allow,
+        ),
+        (
+            "pumpkinpocket:command.smp",
+            "Lightweight SMP commands",
+            PermissionDefault::Allow,
+        ),
+        (
+            "pumpkinpocket:command.skin",
+            "Change player skin from Mojang username",
+            PermissionDefault::Allow,
+        ),
+        (
+            "pumpkinpocket:command.admin",
+            "PumpkinPocket admin controls",
+            PermissionDefault::Op(PermissionLvl::Three),
+        ),
+    ] {
+        registry.register_permission_or_panic(Permission::new(perm, desc, def));
+    }
+
+    dispatcher.register(
+        command("pin", "Set or verify an optional 4-digit account PIN.")
+            .requires("pumpkinpocket:command.pin")
+            .then(
+                literal("off")
+                    .then(argument("current", StringArgumentType::SingleWord).executes(PinOffExecutor)),
+            )
+            .then(argument("code", StringArgumentType::SingleWord).executes(PinSetExecutor)),
+    );
+
+    dispatcher.register(
+        command("spawn", "Teleport to world spawn.")
+            .requires("pumpkinpocket:command.smp")
+            .executes(SpawnExecutor),
+    );
+    dispatcher.register(
+        command("sethome", "Save your home position.")
+            .requires("pumpkinpocket:command.smp")
+            .executes(SetHomeExecutor),
+    );
+    dispatcher.register(
+        command("home", "Teleport to your saved home.")
+            .requires("pumpkinpocket:command.smp")
+            .executes(HomeExecutor),
+    );
+    dispatcher.register(
+        command("tpa", "Request to teleport to a player.")
+            .requires("pumpkinpocket:command.smp")
+            .then(argument("player", StringArgumentType::SingleWord).executes(TpaExecutor)),
+    );
+    dispatcher.register(
+        command("tpaccept", "Accept a pending TPA request.")
+            .requires("pumpkinpocket:command.smp")
+            .executes(TpAcceptExecutor),
+    );
+    dispatcher.register(
+        command("claim", "Claim land around your position.")
+            .requires("pumpkinpocket:command.smp")
+            .executes(ClaimExecutor),
+    );
+    dispatcher.register(
+        command("unclaim", "Remove your land claim.")
+            .requires("pumpkinpocket:command.smp")
+            .executes(UnclaimExecutor),
+    );
+    dispatcher.register(
+        command("pocket", "PumpkinPocket admin controls.")
+            .requires("pumpkinpocket:command.admin")
+            .executes(PocketAdminExecutor)
+            .then(argument("action", StringArgumentType::SingleWord).executes(PocketAdminExecutor)),
+    );
+    dispatcher.register(
+        command("skin", "Change your skin using a Mojang username.")
+            .requires("pumpkinpocket:command.skin")
+            .then(literal("clear").executes(SkinClearExecutor))
+            .then(argument("username", StringArgumentType::SingleWord).executes(SkinSetExecutor)),
+    );
+}
