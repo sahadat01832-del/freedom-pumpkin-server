@@ -446,6 +446,191 @@ impl CommandExecutor for SkinClearExecutor {
     }
 }
 
+/// Applies the paired 2D fallback skin for `model_id` to `target_player` (live if online).
+/// Used by `/3dskin` and `/3dskin set` after the 3D id has been saved.
+async fn apply_model_fallback_skin(
+    server: &std::sync::Arc<crate::server::Server>,
+    target_player: Option<std::sync::Arc<crate::entity::player::Player>>,
+    target_username: &str,
+    model_id: &str,
+    notify_online: bool,
+) -> bool {
+    let entry = if let Some(skin) = POCKET.models.fallback_skin(model_id) {
+        Some(skin)
+    } else if let Some(user) = POCKET.models.fallback_username(model_id) {
+        crate::pocket::skin::fetch_mojang_skin(&user).await.ok()
+    } else {
+        None
+    };
+    let Some(entry) = entry else {
+        if notify_online
+            && let Some(player) = &target_player
+        {
+            player.send_system_message(&TextComponent::text(
+                "§e3D model saved. 2D fallback skin pending (configure data/models_fallback.json or models_fallback_skins.json).",
+            ));
+        }
+        return false;
+    };
+    POCKET.skins.set(target_username, entry.clone());
+    if let Some(player) = &target_player {
+        crate::pocket::skin::SkinStore::apply_live_properties(player, Some(&entry));
+        crate::pocket::skin::refresh_online_player_skin(server, player).await;
+        if notify_online {
+            player.send_system_message(&TextComponent::text(
+                "§a2D fallback skin synced! All launchers now see a matching skin.",
+            ));
+        }
+    }
+    true
+}
+
+struct Skin3dExecutor;
+impl CommandExecutor for Skin3dExecutor {
+    fn execute(&self, context: &CommandContext) -> CommandExecutorResult {
+        let Some(player) = context.source.as_player() else {
+            context
+                .source
+                .send_feedback(TextComponent::text("Only players can use /3dskin."), false);
+            return Ok(0);
+        };
+        let model_id = StringArgumentType::get(context, "model_id")
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        if !crate::pocket::model3d::is_valid_model_id(&model_id) {
+            player.send_system_message(&TextComponent::text(
+                "§cUsage: /3dskin <model_id> | /3dskin clear | /3dskin list",
+            ));
+            return Ok(0);
+        }
+        if let Err(err) = POCKET.models.set(&player.gameprofile.name, &model_id) {
+            player.send_system_message(&TextComponent::text(format!("§c{err}")));
+            return Ok(0);
+        }
+        player.send_system_message(&TextComponent::text(format!(
+            "§a3D model set: §f{model_id}§a. Syncing paired 2D fallback skin..."
+        )));
+        let server = context.server().clone();
+        let player_arc = player.clone();
+        context.server().spawn_task(async move {
+            let name = player_arc.gameprofile.name.clone();
+            let _ = apply_model_fallback_skin(&server, Some(player_arc), &name, &model_id, true).await;
+        });
+        Ok(1)
+    }
+}
+
+struct Skin3dClearExecutor;
+impl CommandExecutor for Skin3dClearExecutor {
+    fn execute(&self, context: &CommandContext) -> CommandExecutorResult {
+        let Some(player) = context.source.as_player() else {
+            context
+                .source
+                .send_feedback(TextComponent::text("Only players can use /3dskin clear."), false);
+            return Ok(0);
+        };
+        let had_model = POCKET.models.clear(&player.gameprofile.name);
+        let had_skin = POCKET.skins.clear(&player.gameprofile.name);
+        crate::pocket::skin::SkinStore::apply_live_properties(&player, None);
+        let server = context.server().clone();
+        let player_arc = player.clone();
+        context.server().spawn_task(async move {
+            crate::pocket::skin::refresh_online_player_skin(&server, &player_arc).await;
+            let msg = if had_model || had_skin {
+                "§a3D skin cleared. 2D fallback skin restored to default."
+            } else {
+                "§7No 3D skin was set."
+            };
+            player_arc.send_system_message(&TextComponent::text(msg));
+        });
+        Ok(1)
+    }
+}
+
+struct Skin3dListExecutor;
+impl CommandExecutor for Skin3dListExecutor {
+    fn execute(&self, context: &CommandContext) -> CommandExecutorResult {
+        let current = context
+            .source
+            .as_player()
+            .and_then(|p| POCKET.models.get(&p.gameprofile.name))
+            .unwrap_or_else(|| "none".to_string());
+        let models = POCKET.models.known_models().join(", ");
+        let msg = format!(
+            "§e3D models: §f{models}§e | Your 3D skin: §a{current}§e | Use /3dskin <model_id> or /3dskin clear"
+        );
+        context.source.send_feedback(TextComponent::text(msg), false);
+        Ok(1)
+    }
+}
+
+/// OP command `/3dskin set <player> <model_id|clear>` (also used by FreedomFeaturesHub RPC).
+struct Skin3dSetExecutor;
+impl CommandExecutor for Skin3dSetExecutor {
+    fn execute(&self, context: &CommandContext) -> CommandExecutorResult {
+        if !context.source.has_permission("pumpkinpocket:command.3dskin.admin") {
+            context
+                .source
+                .send_feedback(TextComponent::text("§cYou do not have permission to use /3dskin set."), false);
+            return Ok(0);
+        }
+        let target = StringArgumentType::get(context, "target")
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let model_raw = StringArgumentType::get(context, "model_id")
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        if target.is_empty() || !crate::pocket::skin::is_valid_mc_username(&target) {
+            context
+                .source
+                .send_feedback(TextComponent::text("§cUsage: /3dskin set <player> <model_id|clear>"), false);
+            return Ok(0);
+        }
+        let server = context.server().clone();
+        let online = server.get_player_by_name(&target);
+        if model_raw == "clear" {
+            POCKET.models.clear(&target);
+            POCKET.skins.clear(&target);
+            context.source.send_feedback(
+                TextComponent::text(format!("§aCleared 3D + 2D fallback skin for §f{target}§a.")),
+                true,
+            );
+            if let Some(player) = online {
+                crate::pocket::skin::SkinStore::apply_live_properties(&player, None);
+                context.server().spawn_task(async move {
+                    crate::pocket::skin::refresh_online_player_skin(&server, &player).await;
+                    player.send_system_message(&TextComponent::text("§eYour 3D skin was cleared by an admin."));
+                });
+            }
+            return Ok(1);
+        }
+        if !crate::pocket::model3d::is_valid_model_id(&model_raw) {
+            context
+                .source
+                .send_feedback(TextComponent::text("§cInvalid model id."), false);
+            return Ok(0);
+        }
+        if let Err(err) = POCKET.models.set(&target, &model_raw) {
+            context
+                .source
+                .send_feedback(TextComponent::text(format!("§c{err}")), false);
+            return Ok(0);
+        }
+        context.source.send_feedback(
+            TextComponent::text(format!("§aSet 3D model §f{model_raw}§a for §f{target}§a. Syncing 2D fallback...")),
+            true,
+        );
+        context.server().spawn_task(async move {
+            let name = target.clone();
+            let _ = apply_model_fallback_skin(&server, online, &name, &model_raw, true).await;
+        });
+        Ok(1)
+    }
+}
+
 pub fn register(dispatcher: &mut CommandDispatcher, registry: &PermissionRegistry) {
     for (perm, desc, def) in [
         (
@@ -462,6 +647,16 @@ pub fn register(dispatcher: &mut CommandDispatcher, registry: &PermissionRegistr
             "pumpkinpocket:command.skin",
             "Change player skin from Mojang username",
             PermissionDefault::Allow,
+        ),
+        (
+            "pumpkinpocket:command.3dskin",
+            "Select a 3D .glb avatar model with automatic 2D fallback skin",
+            PermissionDefault::Allow,
+        ),
+        (
+            "pumpkinpocket:command.3dskin.admin",
+            "Set another player's 3D avatar model",
+            PermissionDefault::Op(PermissionLvl::Three),
         ),
         (
             "pumpkinpocket:command.admin",
@@ -528,5 +723,22 @@ pub fn register(dispatcher: &mut CommandDispatcher, registry: &PermissionRegistr
             .requires("pumpkinpocket:command.skin")
             .then(literal("clear").executes(SkinClearExecutor))
             .then(argument("username", StringArgumentType::SingleWord).executes(SkinSetExecutor)),
+    );
+    dispatcher.register(
+        command("3dskin", "Choose a 3D .glb avatar model with automatic 2D fallback skin.")
+            .requires("pumpkinpocket:command.3dskin")
+            .then(literal("clear").executes(Skin3dClearExecutor))
+            .then(literal("list").executes(Skin3dListExecutor))
+            .then(
+                literal("set").then(
+                    argument("target", StringArgumentType::SingleWord).then(
+                        argument("model_id", StringArgumentType::SingleWord)
+                            .executes(Skin3dSetExecutor),
+                    ),
+                ),
+            )
+            .then(
+                argument("model_id", StringArgumentType::SingleWord).executes(Skin3dExecutor),
+            ),
     );
 }

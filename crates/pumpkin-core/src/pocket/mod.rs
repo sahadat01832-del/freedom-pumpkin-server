@@ -7,6 +7,7 @@ pub mod commands;
 pub mod config;
 pub mod events;
 pub mod features;
+pub mod model3d;
 pub mod multiversion;
 pub mod pregen;
 pub mod security;
@@ -21,6 +22,7 @@ use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 use self::config::PocketConfig;
 use self::events::EventRuntime;
 use self::features::FeatureRuntime;
+use self::model3d::ModelStore;
 use self::pregen::PregenController;
 use self::security::SecurityManager;
 use self::skin::SkinStore;
@@ -32,6 +34,7 @@ pub struct PocketRuntime {
     pub config: RwLock<PocketConfig>,
     pub security: SecurityManager,
     pub skins: SkinStore,
+    pub models: ModelStore,
     pub smp: SmpManager,
     pub events: EventRuntime,
     pub features: FeatureRuntime,
@@ -53,6 +56,11 @@ impl PocketRuntime {
             config: RwLock::new(cfg),
             security: SecurityManager::load("pocket-pins.json"),
             skins: SkinStore::load("data/player_skins.json"),
+            models: ModelStore::load(
+                "data/models_db.json",
+                "data/models_fallback.json",
+                "data/models_fallback_skins.json",
+            ),
             smp: SmpManager::load("pocket-homes.json", "pocket-claims.json"),
             events: EventRuntime::new(events_dir),
             features: FeatureRuntime::new(features_dir),

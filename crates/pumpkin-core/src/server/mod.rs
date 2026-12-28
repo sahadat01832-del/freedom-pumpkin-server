@@ -1224,6 +1224,7 @@ impl Server {
         }
         // Apply persisted native `/skin` override before broadcast & Bedrock avatar fetch.
         crate::pocket::POCKET.skins.apply_to_player(&player);
+        crate::pocket::POCKET.models.apply_to_player(&player);
         let player_clone = player.clone();
         self.spawn_task(async move {
             let properties = player_clone.gameprofile.properties.load().clone();
@@ -2017,6 +2018,7 @@ impl Server {
             }
             self.flush_pending_block_updates();
             Self::resume_player_flushes(&suspended);
+            crate::pocket::POCKET.models.sync_npc_tags(self);
         });
     }
 
