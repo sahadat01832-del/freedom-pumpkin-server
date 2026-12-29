@@ -221,6 +221,37 @@ fn copy_optional(
     if present { value(read, out) } else { Some(()) }
 }
 
+fn copy_string(read: &mut &[u8], out: &mut Vec<u8>) -> Option<()> {
+    let len = read.get_var_int().ok()?;
+    out.write_var_int(&len).ok()?;
+    copy(read, usize::try_from(len.0).ok()?, out)
+}
+
+fn copy_resolvable_profile(read: &mut &[u8], out: &mut Vec<u8>) -> Option<()> {
+    let full_profile = read.get_bool().ok()?;
+    out.write_bool(full_profile).ok()?;
+    if full_profile {
+        copy(read, 16, out)?;
+        copy_string(read, out)?;
+    } else {
+        copy_optional(read, out, copy_string)?;
+        copy_optional(read, out, |r, o| copy(r, 16, o))?;
+    }
+    let props_len = read.get_var_int().ok()?;
+    out.write_var_int(&props_len).ok()?;
+    let props_count = usize::try_from(props_len.0).ok()?;
+    for _ in 0..props_count {
+        copy_string(read, out)?;
+        copy_string(read, out)?;
+        copy_optional(read, out, copy_string)?;
+    }
+    copy_optional(read, out, copy_string)?;
+    copy_optional(read, out, copy_string)?;
+    copy_optional(read, out, copy_string)?;
+    copy_optional(read, out, copy_var_int)?;
+    Some(())
+}
+
 fn write_component(
     read: &mut &[u8],
     version: JavaMinecraftVersion,
@@ -498,7 +529,8 @@ fn write_value(
             let id = remap_registry_id("painting_variant", holder - 1, version);
             out.write_var_int(&VarInt(id + 1)).ok()
         }
-        // TODO: resolvable profiles and inline painting variants
+        id if id == M::RESOLVABLE_PROFILE.id => copy_resolvable_profile(read, out),
+        // TODO: inline painting variants
         _ => None,
     }
 }
