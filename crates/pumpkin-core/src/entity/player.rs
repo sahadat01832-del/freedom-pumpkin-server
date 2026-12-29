@@ -3900,33 +3900,42 @@ impl Player {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .allow_flying;
+            let is_frozen = self.is_movement_locked.load(Ordering::Relaxed)
+                || crate::pocket::POCKET.security.is_frozen(&self.gameprofile.id);
+            let client_stalled =
+                client.last_packet_time.load().elapsed() > std::time::Duration::from_secs(1);
             if client.client_is_floating.load(Ordering::Relaxed)
                 && !allow_flight
                 && !may_fly
+                && !is_frozen
+                && self.has_client_loaded()
+                && !self.is_awaiting_teleport()
                 && !self.is_spectator()
                 && !self.is_sleeping()
                 && !self.living_entity.entity.has_vehicle()
                 && !self.living_entity.is_dead_or_dying()
             {
-                let ticks = client
-                    .above_ground_tick_count
-                    .fetch_add(1, Ordering::Relaxed)
-                    + 1;
-                if ticks > Self::get_maximum_flying_ticks(self) {
-                    self.kick(
-                        DisconnectReason::Kicked,
-                        &TextComponent::translate(
-                            pumpkin_data::translation::java::MULTIPLAYER_DISCONNECT_FLYING,
-                            [],
-                        ),
-                    );
-                    client.reset_flying_ticks();
-                    if client.is_closed() {
-                        warn!(
-                            "{} was kicked for floating too long!",
-                            self.gameprofile.name
+                if !client_stalled {
+                    let ticks = client
+                        .above_ground_tick_count
+                        .fetch_add(1, Ordering::Relaxed)
+                        + 1;
+                    if ticks > Self::get_maximum_flying_ticks(self) {
+                        self.kick(
+                            DisconnectReason::Kicked,
+                            &TextComponent::translate(
+                                pumpkin_data::translation::java::MULTIPLAYER_DISCONNECT_FLYING,
+                                [],
+                            ),
                         );
-                        return;
+                        client.reset_flying_ticks();
+                        if client.is_closed() {
+                            warn!(
+                                "{} was kicked for floating too long!",
+                                self.gameprofile.name
+                            );
+                            return;
+                        }
                     }
                 }
             } else {

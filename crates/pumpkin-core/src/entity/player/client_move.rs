@@ -157,7 +157,8 @@ impl Player {
         let position = entity.pos.load();
         let teleport_id = self.start_teleport(position);
         match self.client.as_ref() {
-            ClientPlatform::Java(_) => {
+            ClientPlatform::Java(client) => {
+                client.reset_flying_ticks();
                 self.send_teleport_packet(&CPlayerPosition::new(
                     teleport_id.into(),
                     position,
@@ -209,6 +210,9 @@ impl Player {
 
         // Vanilla `absSnapRotationTo` while awaiting a teleport: look only.
         if self.is_awaiting_teleport() {
+            if let ClientPlatform::Java(client) = self.client.as_ref() {
+                client.reset_flying_ticks();
+            }
             self.apply_and_broadcast_look(requested);
             return ClientMoveOutcome::Ignored;
         }
@@ -337,18 +341,32 @@ impl Player {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .allow_flying;
-            let floating = !self.is_spectator()
+            let floating = requested.position.is_some()
+                && delta.y >= -0.03125
+                && !requested.on_ground
+                && !self.is_spectator()
                 && !allow_flight
                 && !may_fly
+                && !self.living_entity.is_in_water()
+                && !self.living_entity.has_landed_in_liquid()
+                && !self.on_climbable()
                 && !self
                     .living_entity
                     .has_effect(&pumpkin_data::effect::StatusEffect::LEVITATION)
+                && !self
+                    .living_entity
+                    .has_effect(&pumpkin_data::effect::StatusEffect::SLOW_FALLING)
                 && !entity.is_fall_flying()
                 && !self.living_entity.is_auto_spin_attack()
                 && self
                     .world()
                     .no_blocks_around(self, entity.bounding_box.load());
-            client.client_is_floating.store(floating, Ordering::Relaxed);
+            if requested.position.is_some() {
+                client.client_is_floating.store(floating, Ordering::Relaxed);
+                if !floating {
+                    client.above_ground_tick_count.store(0, Ordering::Relaxed);
+                }
+            }
         }
 
         let pos_changed = delta.length_squared() > 0.0;

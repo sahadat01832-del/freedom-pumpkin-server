@@ -372,7 +372,9 @@ fn handle_command(server: &Arc<Server>, cmd: &NpcCommand) -> NpcAck {
                 let yaw = cmd.yaw.filter(|v| v.is_finite());
                 let pitch = cmd.pitch.filter(|v| v.is_finite()).map(|v| v.clamp(-90.0, 90.0));
                 entity.teleport(Vector3::new(x, y, z), yaw, pitch, world.clone());
-                if let (Some(y), Some(p)) = (yaw, pitch) {
+                if yaw.is_some() || pitch.is_some() {
+                    let y = yaw.unwrap_or_else(|| base.yaw.load());
+                    let p = pitch.unwrap_or_else(|| base.pitch.load());
                     broadcast_rotation(&world, base, y, p);
                 }
                 Ok(())
