@@ -889,20 +889,26 @@ impl PluginManager {
 
         let start_time = std::time::Instant::now();
 
-        println!(
-            "\n{} \"{}\" ({}) requests the following permissions:",
-            "Plugin".bold(),
-            metadata.name.cyan(),
-            metadata.version.green()
-        );
-        for permission in pending {
-            println!(
-                "  - {}: {}",
-                permission.yellow().bold(),
-                permissions::get_permission_description(permission)
-                    .unwrap_or("<unknown permission>")
-                    .italic()
+        {
+            use std::io::Write;
+            let mut stdout = std::io::stdout().lock();
+            let _ = writeln!(
+                stdout,
+                "\n{} \"{}\" ({}) requests the following permissions:",
+                "Plugin".bold(),
+                metadata.name.cyan(),
+                metadata.version.green()
             );
+            for permission in pending {
+                let _ = writeln!(
+                    stdout,
+                    "  - {}: {}",
+                    permission.yellow().bold(),
+                    permissions::get_permission_description(permission)
+                        .unwrap_or("<unknown permission>")
+                        .italic()
+                );
+            }
         }
 
         let prompt = format!(

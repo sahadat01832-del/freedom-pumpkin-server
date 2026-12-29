@@ -9,6 +9,7 @@ pub mod events;
 pub mod features;
 pub mod model3d;
 pub mod multiversion;
+pub mod npc_hook;
 pub mod pregen;
 pub mod security;
 pub mod skin;
@@ -101,6 +102,7 @@ impl PocketRuntime {
         self.events.reload_from_disk();
         self.features.reload_all();
         self.sky_portal.reload();
+        self.models.reload();
         cfg
     }
 

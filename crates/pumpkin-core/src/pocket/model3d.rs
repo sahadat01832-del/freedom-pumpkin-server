@@ -18,6 +18,11 @@ use serde::{Deserialize, Serialize};
 use super::skin::SkinOverride;
 use crate::server::Server;
 
+const NPC_MODELS_PATH: &str = "data/models_npcs.json";
+/// Skip overwriting an existing non-empty `data/models_npcs.json` with `{}`
+/// during the first N scans (~10s) while chunks and tagged mannequins finish loading.
+const EMPTY_GRACE_SCANS: u64 = 10;
+
 /// Default `model_id -> paired 2D Mojang fallback username` mapping.
 pub const DEFAULT_FALLBACKS: &[(&str, &str)] = &[
     ("chisa", "chisa"),
@@ -29,6 +34,34 @@ pub const DEFAULT_FALLBACKS: &[(&str, &str)] = &[
 ];
 
 static NPC_SCAN_TICK: AtomicU64 = AtomicU64::new(0);
+static NPC_SCAN_COUNT: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct FileSig {
+    len: u64,
+    modified_ns: u128,
+}
+
+fn file_sig(path: &str) -> Option<FileSig> {
+    let meta = fs::metadata(path).ok()?;
+    let modified_ns = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_nanos());
+    Some(FileSig {
+        len: meta.len(),
+        modified_ns,
+    })
+}
+
+fn file_has_non_empty_json_object(path: &str) -> bool {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return false;
+    };
+    let trimmed = raw.trim();
+    trimmed.starts_with('{') && trimmed.len() > 2 && trimmed != "{}"
+}
 
 /// Validates a model id (`1..=48` chars, ASCII alphanumeric plus `_`, `-`, `.`).
 #[must_use]
@@ -58,6 +91,7 @@ pub struct ModelStore {
     fallbacks: Mutex<HashMap<String, String>>,
     fallback_skins: Mutex<HashMap<String, SkinOverride>>,
     last_npc_json: Mutex<String>,
+    last_sigs: Mutex<(Option<FileSig>, Option<FileSig>, Option<FileSig>)>,
 }
 
 fn now_secs() -> u64 {
@@ -66,7 +100,21 @@ fn now_secs() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
-fn write_atomic(path: &str, json: &str) {
+fn set_world_readable(path: &str) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(meta) = fs::metadata(path) {
+            let mut perms = meta.permissions();
+            perms.set_mode(0o644);
+            let _ = fs::set_permissions(path, perms);
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+}
+
+fn write_atomic(path: &str, json: &str) -> bool {
     let p = Path::new(path);
     if let Some(parent) = p.parent()
         && !parent.as_os_str().is_empty()
@@ -74,11 +122,65 @@ fn write_atomic(path: &str, json: &str) {
         let _ = fs::create_dir_all(parent);
     }
     let tmp = format!("{path}.tmp");
-    if fs::write(&tmp, json).is_ok() && fs::rename(&tmp, path).is_ok() {
-        return;
+    if fs::write(&tmp, json).is_ok() {
+        set_world_readable(&tmp);
+        if fs::rename(&tmp, path).is_ok() {
+            return true;
+        }
+        let _ = fs::remove_file(&tmp);
     }
-    let _ = fs::remove_file(&tmp);
-    let _ = fs::write(path, json);
+    if fs::write(path, json).is_ok() {
+        set_world_readable(path);
+        return true;
+    }
+    false
+}
+
+fn load_fallbacks(path: &str) -> HashMap<String, String> {
+    let mut fallbacks: HashMap<String, String> = DEFAULT_FALLBACKS
+        .iter()
+        .map(|(m, u)| ((*m).to_string(), (*u).to_string()))
+        .collect();
+    if let Ok(raw) = fs::read_to_string(path)
+        && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
+    {
+        let obj = val
+            .get("models")
+            .and_then(serde_json::Value::as_object)
+            .or_else(|| val.as_object());
+        if let Some(obj) = obj {
+            for (k, v) in obj {
+                let user = v
+                    .as_str()
+                    .or_else(|| {
+                        v.get("fallback_2d_username")
+                            .and_then(serde_json::Value::as_str)
+                    })
+                    .or_else(|| {
+                        v.get("fallback_2d_skin")
+                            .and_then(serde_json::Value::as_str)
+                    })
+                    .unwrap_or("")
+                    .trim();
+                if !user.is_empty() && is_valid_model_id(k) {
+                    fallbacks.insert(k.trim().to_ascii_lowercase(), user.to_string());
+                }
+            }
+        }
+    }
+    fallbacks
+}
+
+fn load_fallback_skins(path: &str) -> HashMap<String, SkinOverride> {
+    let mut fallback_skins: HashMap<String, SkinOverride> = HashMap::new();
+    if let Ok(raw) = fs::read_to_string(path)
+        && let Ok(map) = serde_json::from_str::<HashMap<String, SkinOverride>>(&raw)
+    {
+        for (k, v) in map {
+            fallback_skins.insert(k.trim().to_ascii_lowercase(), v);
+        }
+    }
+    fallback_skins
 }
 
 fn load_assignments(path: &str) -> HashMap<String, ModelAssignment> {
@@ -143,39 +245,13 @@ impl ModelStore {
         let fallback_path = fallback_path.into();
         let fallback_skins_path = fallback_skins_path.into();
         let assignments = load_assignments(&path);
-        let mut fallbacks: HashMap<String, String> = DEFAULT_FALLBACKS
-            .iter()
-            .map(|(m, u)| ((*m).to_string(), (*u).to_string()))
-            .collect();
-        if let Ok(raw) = fs::read_to_string(&fallback_path)
-            && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
-        {
-            let obj = val
-                .get("models")
-                .and_then(serde_json::Value::as_object)
-                .or_else(|| val.as_object());
-            if let Some(obj) = obj {
-                for (k, v) in obj {
-                    let user = v
-                        .as_str()
-                        .or_else(|| v.get("fallback_2d_username").and_then(serde_json::Value::as_str))
-                        .or_else(|| v.get("fallback_2d_skin").and_then(serde_json::Value::as_str))
-                        .unwrap_or("")
-                        .trim();
-                    if !user.is_empty() && is_valid_model_id(k) {
-                        fallbacks.insert(k.trim().to_ascii_lowercase(), user.to_string());
-                    }
-                }
-            }
-        }
-        let mut fallback_skins: HashMap<String, SkinOverride> = HashMap::new();
-        if let Ok(raw) = fs::read_to_string(&fallback_skins_path)
-            && let Ok(map) = serde_json::from_str::<HashMap<String, SkinOverride>>(&raw)
-        {
-            for (k, v) in map {
-                fallback_skins.insert(k.trim().to_ascii_lowercase(), v);
-            }
-        }
+        let fallbacks = load_fallbacks(&fallback_path);
+        let fallback_skins = load_fallback_skins(&fallback_skins_path);
+        let sigs = (
+            file_sig(&path),
+            file_sig(&fallback_path),
+            file_sig(&fallback_skins_path),
+        );
         Self {
             path,
             fallback_path,
@@ -184,12 +260,67 @@ impl ModelStore {
             fallbacks: Mutex::new(fallbacks),
             fallback_skins: Mutex::new(fallback_skins),
             last_npc_json: Mutex::new(String::new()),
+            last_sigs: Mutex::new(sigs),
+        }
+    }
+
+    /// Force-reloads `models_db.json`, `models_fallback.json`, and
+    /// `models_fallback_skins.json` from disk for zero-recompile live model swaps.
+    pub fn reload(&self) {
+        let assignments = load_assignments(&self.path);
+        let fallbacks = load_fallbacks(&self.fallback_path);
+        let fallback_skins = load_fallback_skins(&self.fallback_skins_path);
+        let sigs = (
+            file_sig(&self.path),
+            file_sig(&self.fallback_path),
+            file_sig(&self.fallback_skins_path),
+        );
+        *self
+            .assignments
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = assignments;
+        *self
+            .fallbacks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = fallbacks;
+        *self
+            .fallback_skins
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = fallback_skins;
+        *self
+            .last_sigs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = sigs;
+    }
+
+    /// Cheap metadata-only check that reloads model JSON files if any changed on disk.
+    pub fn reload_if_changed(&self) {
+        let cur = (
+            file_sig(&self.path),
+            file_sig(&self.fallback_path),
+            file_sig(&self.fallback_skins_path),
+        );
+        let changed = {
+            let prev = self
+                .last_sigs
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *prev != cur
+        };
+        if changed {
+            self.reload();
         }
     }
 
     fn save_locked(&self, map: &HashMap<String, ModelAssignment>) {
-        if let Ok(json) = serde_json::to_string_pretty(map) {
-            write_atomic(&self.path, &json);
+        if let Ok(json) = serde_json::to_string_pretty(map)
+            && write_atomic(&self.path, &json)
+        {
+            let mut sigs = self
+                .last_sigs
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            sigs.0 = file_sig(&self.path);
         }
     }
 
@@ -331,6 +462,18 @@ impl ModelStore {
         if tick % 20 != 0 {
             return;
         }
+        self.reload_if_changed();
+        let scan = NPC_SCAN_COUNT.fetch_add(1, Ordering::Relaxed);
+        self.publish_npc_tags_inner(server, scan < EMPTY_GRACE_SCANS);
+    }
+
+    /// Immediately publishes tagged NPCs to `data/models_npcs.json` without waiting for
+    /// the 20-tick interval (used after spawning or re-tagging an NPC).
+    pub fn publish_npc_tags_now(&self, server: &Arc<Server>) {
+        self.publish_npc_tags_inner(server, false);
+    }
+
+    fn publish_npc_tags_inner(&self, server: &Arc<Server>, protect_existing_on_empty: bool) {
         let mut npcs: BTreeMap<String, String> = BTreeMap::new();
         for world in server.worlds.load().iter() {
             let entities = world.entities.load();
@@ -363,6 +506,12 @@ impl ModelStore {
                 }
             }
         }
+        if npcs.is_empty()
+            && protect_existing_on_empty
+            && file_has_non_empty_json_object(NPC_MODELS_PATH)
+        {
+            return;
+        }
         let Ok(json) = serde_json::to_string(&npcs) else {
             return;
         };
@@ -370,11 +519,13 @@ impl ModelStore {
             .last_npc_json
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if *last == json {
+        let file_missing = !Path::new(NPC_MODELS_PATH).exists();
+        if !file_missing && *last == json {
             return;
         }
-        write_atomic("data/models_npcs.json", &json);
-        *last = json;
+        if write_atomic(NPC_MODELS_PATH, &json) {
+            *last = json;
+        }
     }
 
     #[must_use]
@@ -385,5 +536,64 @@ impl ModelStore {
     #[must_use]
     pub fn fallback_skins_path(&self) -> &str {
         &self.fallback_skins_path
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "pumpkin_model3d_test_{}_{}_{}",
+            name,
+            std::process::id(),
+            now_secs()
+        ));
+        let _ = fs::create_dir_all(&dir);
+        dir
+    }
+
+    #[test]
+    fn reload_if_changed_picks_up_live_model_swaps() {
+        let dir = temp_dir("reload");
+        let db = dir.join("models_db.json");
+        let fb = dir.join("models_fallback.json");
+        let fbs = dir.join("models_fallback_skins.json");
+        fs::write(&db, r#"{"chisaguide":{"username":"ChisaGuide","model_id":"chisa"}}"#).unwrap();
+        fs::write(&fb, r#"{"chisa":"chisa"}"#).unwrap();
+
+        let store = ModelStore::load(
+            db.to_string_lossy().to_string(),
+            fb.to_string_lossy().to_string(),
+            fbs.to_string_lossy().to_string(),
+        );
+        assert_eq!(store.get("ChisaGuide").as_deref(), Some("chisa"));
+
+        // Ensure mtime/len differs for reliable stat detection.
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        fs::write(
+            &db,
+            r#"{"chisaguide":{"username":"ChisaGuide","model_id":"sakura","updated_at":2}}"#,
+        )
+        .unwrap();
+        fs::write(&fb, r#"{"sakura":"sakuraskin"}"#).unwrap();
+
+        store.reload_if_changed();
+        assert_eq!(store.get("ChisaGuide").as_deref(), Some("sakura"));
+        assert_eq!(store.fallback_username("sakura").as_deref(), Some("sakuraskin"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn non_empty_json_object_detection() {
+        let dir = temp_dir("empty_check");
+        let f = dir.join("models_npcs.json");
+        fs::write(&f, "{}").unwrap();
+        assert!(!file_has_non_empty_json_object(&f.to_string_lossy()));
+        fs::write(&f, r#"{"uuid-1":"chisa"}"#).unwrap();
+        assert!(file_has_non_empty_json_object(&f.to_string_lossy()));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

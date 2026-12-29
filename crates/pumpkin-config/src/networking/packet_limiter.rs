@@ -27,8 +27,8 @@ impl Default for PacketLimiterConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            max_packet_rate: 500.0,
-            burst_capacity: 500.0,
+            max_packet_rate: 600.0,
+            burst_capacity: 2400.0,
             kick_message: "Kicked for spamming packets".to_string(),
         }
     }

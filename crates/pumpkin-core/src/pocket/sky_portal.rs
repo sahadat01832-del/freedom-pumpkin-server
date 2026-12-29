@@ -665,6 +665,7 @@ impl SkyPortalManager {
             });
         }
         world.spawn_entity(entity);
+        super::POCKET.models.publish_npc_tags_now(server);
         Ok(format!(
             "Spawned {} ({}) at ({:.1}, {:.1}, {:.1}).",
             cfg.npc.name, cfg.npc.model_tag, cfg.npc.x, cfg.npc.y, cfg.npc.z

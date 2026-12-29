@@ -247,6 +247,9 @@ impl JavaClient {
     ) -> Self {
         let (send, recv) = tokio::sync::mpsc::unbounded_channel();
 
+        pending
+            .packet_limiter
+            .grant_join_grace(std::time::Duration::from_secs(15));
         Self {
             id: pending.id,
             gameprofile,

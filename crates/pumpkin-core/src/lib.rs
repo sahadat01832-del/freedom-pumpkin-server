@@ -390,6 +390,8 @@ impl PumpkinServer {
             }
         }
 
+        server.spawn_task(crate::pocket::npc_hook::run_npc_hook(server.clone()));
+
         Ticker::spawn(server.clone()).map_err(ServerSetupError::TickerSpawn)?;
 
         let nethernet_listener = Self::bind_nethernet(&server, ice_socket).await;
