@@ -23,10 +23,12 @@ use pumpkin_data::damage::DamageType;
 use pumpkin_data::data_component_impl::{ProfileImpl, ProfileProperty};
 use pumpkin_data::dimension::Dimension;
 use pumpkin_data::entity::{EntityPose, EntityType};
+use pumpkin_protocol::bedrock::client::CMoveActorAbsolute;
 use pumpkin_protocol::bedrock::server::text::SText;
 use pumpkin_protocol::codec::var_int::VarInt;
+use pumpkin_protocol::codec::var_ulong::VarULong;
 use pumpkin_protocol::java::client::play::{
-    Animation, CEntityAnimation, CHeadRot, CSystemChatMessage, CUpdateEntityRot,
+    Animation, CEntityAnimation, CEntityPositionSync, CHeadRot, CSystemChatMessage, CUpdateEntityRot,
 };
 use pumpkin_util::math::pack_degrees;
 use pumpkin_util::math::position::BlockPos;
@@ -239,6 +241,7 @@ struct PendingRespawn {
 #[derive(Default)]
 struct HookRuntime {
     subscriber: Option<(SocketAddr, Instant)>,
+    last_no_sub_warn: Option<Instant>,
     agents: HashMap<String, AgentState>,
     pending_respawns: Vec<PendingRespawn>,
 }
@@ -290,11 +293,36 @@ pub fn runtime_status_summary() -> String {
     }
 }
 
+fn uuid_to_i32_array(uuid: Uuid) -> [i32; 4] {
+    let v = uuid.as_u128();
+    [
+        (v >> 96) as i32,
+        (v >> 64) as i32,
+        (v >> 32) as i32,
+        v as i32,
+    ]
+}
+
+fn match_active_agent<'a>(
+    agents: &'a [crate::pocket::npc_agent::AiAgentEntry],
+    base: &crate::entity::Entity,
+    tags: &[String],
+) -> Option<&'a crate::pocket::npc_agent::AiAgentEntry> {
+    let plain_name = (**base.custom_name.load())
+        .as_ref()
+        .map(|c| strip_mc_codes(&c.clone().get_text()).to_ascii_lowercase())
+        .unwrap_or_default();
+    agents.iter().find(|a| {
+        let at = a.effective_tag();
+        let mtag = format!("glb_{}", a.effective_model_3d());
+        let name_lc = a.name.trim().to_ascii_lowercase();
+        tags.iter().any(|t| t == at || t.eq_ignore_ascii_case(&mtag))
+            || (!plain_name.is_empty() && !name_lc.is_empty() && plain_name.contains(&name_lc))
+    })
+}
+
 /// Emits `ON_CHAT` to the subscribed relay for each active AI agent near the speaker.
 pub fn on_player_chat(server: &Arc<Server>, player: &Arc<Player>, message: &str) {
-    if !HAS_SUBSCRIBER.load(Ordering::Relaxed) {
-        return;
-    }
     let trimmed = message.trim();
     if trimmed.is_empty() {
         return;
@@ -312,7 +340,6 @@ pub fn on_player_chat(server: &Arc<Server>, player: &Arc<Player>, message: &str)
             continue;
         }
         let tag = agent.effective_tag().to_owned();
-        // Use live entity position if loaded, else configured position.
         let (ax, ay, az) = find_entity_by_tag(server, &tag)
             .map(|(_, e)| {
                 let p = e.get_entity().pos.load();
@@ -342,32 +369,29 @@ pub fn on_player_chat(server: &Arc<Server>, player: &Arc<Player>, message: &str)
     }
 }
 
-/// Emits `ON_HURT` when an active AI-tagged entity takes damage (or gets poked while invulnerable).
+/// Emits `ON_HURT` when an active AI-tagged entity takes damage (or gets poked while invulnerable)
+/// and triggers a lightweight instant local reflex even while waiting for the LLM.
 pub fn on_entity_hurt(
-    _server: &Arc<Server>,
+    server: &Arc<Server>,
     victim: &dyn EntityBase,
     attacker: Option<&dyn EntityBase>,
     damage: f32,
     remaining_hp: f32,
     invulnerable_poke: bool,
 ) {
-    if !HAS_SUBSCRIBER.load(Ordering::Relaxed) {
-        return;
-    }
     let base = victim.get_entity();
     let tags: Vec<String> = base
         .scoreboard_tags
         .lock()
         .map(|s| s.iter().cloned().collect())
         .unwrap_or_default();
-    if tags.is_empty() {
+    let has_name = (**base.custom_name.load()).is_some();
+    if tags.is_empty() && !has_name {
         return;
     }
     let cfg = load_agents_config(Path::new(DEFAULT_AI_AGENTS_PATH));
-    let Some(agent) = cfg.active_agents().into_iter().find(|a| {
-        let at = a.effective_tag();
-        tags.iter().any(|t| t == at)
-    }) else {
+    let active = cfg.active_agents();
+    let Some(agent) = match_active_agent(&active, base, &tags) else {
         return;
     };
     let tag = agent.effective_tag().to_owned();
@@ -406,6 +430,34 @@ pub fn on_entity_hurt(
             })
             .unwrap_or_else(|| "bare hand".to_owned());
         let dir = compass_direction(base.pos.load(), atk.get_entity().pos.load());
+
+        // Instant local reflex: turn to face attacker, swing arm, and step back if free_will_actions.
+        if agent.free_will_actions
+            && let Some((world, _)) = find_entity_by_tag(server, &tag)
+        {
+            let vpos = base.pos.load();
+            let apos = atk.get_entity().pos.load();
+            let (yaw, pitch) = compute_look_angles(
+                vpos,
+                Vector3::new(apos.x, apos.y + EYE_HEIGHT_APPROX, apos.z),
+            );
+            broadcast_rotation(&world, base, yaw, pitch);
+            swing_hand(&world, base, false);
+            if !invulnerable_poke {
+                let dx = vpos.x - apos.x;
+                let dz = vpos.z - apos.z;
+                let len = dx.hypot(dz).max(0.01);
+                let step = Vector3::new(vpos.x + dx / len * 0.45, vpos.y, vpos.z + dz / len * 0.45);
+                let gp = GridPos::new(step.x.floor() as i32, step.y.floor() as i32, step.z.floor() as i32);
+                if is_standable_world(&world, gp) {
+                    if let Some(m) = victim.cast_any().downcast_ref::<MannequinEntity>() {
+                        m.set_immovable(false);
+                    }
+                    base.set_has_no_gravity(false);
+                    broadcast_move_and_rotation(&world, victim, step, yaw, pitch);
+                }
+            }
+        }
         (name, weapon, dir)
     } else {
         ("environment".to_owned(), "unknown".to_owned(), "nearby")
@@ -432,22 +484,19 @@ pub fn on_entity_death(_server: &Arc<Server>, victim: &dyn EntityBase) {
         .lock()
         .map(|s| s.iter().cloned().collect())
         .unwrap_or_default();
-    if tags.is_empty() {
+    let has_name = (**base.custom_name.load()).is_some();
+    if tags.is_empty() && !has_name {
         return;
     }
     let cfg = load_agents_config(Path::new(DEFAULT_AI_AGENTS_PATH));
-    let Some(agent) = cfg.agents.iter().find(|a| {
-        let at = a.effective_tag();
-        tags.iter().any(|t| t == at)
-    }) else {
+    let Some(agent) = match_active_agent(&cfg.agents, base, &tags) else {
         return;
     };
     let tag = agent.effective_tag().to_owned();
+    info!("[NPC_HOOK] ON_DEATH matched agent={} tag={} uuid={}", agent.name, tag, base.entity_uuid);
 
-    if HAS_SUBSCRIBER.load(Ordering::Relaxed) {
-        let ev = build_on_death_event(&tag, &tags, &agent.name);
-        emit_event(&ev);
-    }
+    let ev = build_on_death_event(&tag, &tags, &agent.name);
+    emit_event(&ev);
 
     if let Ok(mut state) = HOOK_STATE.lock() {
         if let Some(a) = state.agents.get_mut(&tag) {
@@ -664,7 +713,7 @@ fn step_agent_task(server: &Arc<Server>, tag: &str, tick: u64) {
                         cur_pos.z - (tpos.z - cur_pos.z) * 0.4,
                     );
                     let next = compute_step_position(cur_pos, away, Some(0.32));
-                    entity.teleport(next, Some(yaw), Some(pitch), world.clone());
+                    broadcast_move_and_rotation(&world, entity.as_ref(), next, yaw, pitch);
                     try_auto_eat(tag, living);
                     return_task(tag, cur_task, true);
                     return;
@@ -674,7 +723,7 @@ fn step_agent_task(server: &Arc<Server>, tag: &str, tick: u64) {
             let dsq = dist_sq(cur_pos, tpos);
             if dsq > MELEE_RANGE_SQ {
                 let step = compute_step_position(cur_pos, tpos, Some(0.32));
-                entity.teleport(step, Some(yaw), Some(pitch), world.clone());
+                broadcast_move_and_rotation(&world, entity.as_ref(), step, yaw, pitch);
             } else {
                 // Lightweight strafe step + swing + melee hit on cooldown.
                 let dx = tpos.x - cur_pos.x;
@@ -684,7 +733,7 @@ fn step_agent_task(server: &Arc<Server>, tag: &str, tick: u64) {
                 let sz = dx / len * 0.14 * *strafe_dir;
                 let strafe_pos = Vector3::new(cur_pos.x + sx, cur_pos.y, cur_pos.z + sz);
                 if is_standable_world(&world, GridPos::new(strafe_pos.x.floor() as i32, strafe_pos.y.floor() as i32, strafe_pos.z.floor() as i32)) {
-                    entity.teleport(strafe_pos, Some(yaw), Some(pitch), world.clone());
+                    broadcast_move_and_rotation(&world, entity.as_ref(), strafe_pos, yaw, pitch);
                 }
                 if tick.saturating_sub(*last_attack_tick) >= ATTACK_COOLDOWN_TICKS {
                     *last_attack_tick = tick;
@@ -961,8 +1010,12 @@ fn handle_command(server: &Arc<Server>, cmd: &NpcCommand, peer: SocketAddr) -> N
     match cmd_name.as_str() {
         "subscribe" => {
             if let Ok(mut state) = HOOK_STATE.lock() {
+                let changed = state.subscriber.map(|(a, _)| a) != Some(peer);
                 state.subscriber = Some((peer, Instant::now()));
                 HAS_SUBSCRIBER.store(true, Ordering::Relaxed);
+                if changed {
+                    info!("[NPC_HOOK] relay subscribed from {peer}");
+                }
             }
             return NpcAck::ok(cmd_name, None);
         }
@@ -1045,17 +1098,25 @@ fn handle_command(server: &Arc<Server>, cmd: &NpcCommand, peer: SocketAddr) -> N
                 && y.is_finite()
                 && z.is_finite()
             {
+                if let Some(m) = entity.cast_any().downcast_ref::<MannequinEntity>() {
+                    m.set_immovable(false);
+                }
+                base.set_has_no_gravity(false);
                 let goal = Vector3::new(x, y, z);
-                let speed = cmd.speed.filter(|s| s.is_finite() && *s > 0.0).unwrap_or(0.28).clamp(0.05, 0.6);
+                let speed = cmd.speed.filter(|s| s.is_finite() && *s > 0.0).unwrap_or(0.28).clamp(0.05, 0.8);
                 let from = base.pos.load();
                 let dist = dist_sq(from, goal).sqrt();
+                info!(
+                    "[NPC_HOOK] move_to {tag_key} ({:.2},{:.2},{:.2}) -> ({:.2},{:.2},{:.2}) dist={dist:.2}",
+                    from.x, from.y, from.z, x, y, z
+                );
                 if dist <= 1.5 {
-                    let next = compute_step_position(from, goal, Some(speed));
+                    let next = compute_step_position(from, goal, Some(speed.max(dist)));
                     let (yaw, _) = compute_look_angles(from, Vector3::new(x, from.y + EYE_HEIGHT_APPROX, z));
-                    entity.teleport(next, Some(yaw), Some(0.0), world.clone());
-                    broadcast_rotation(&world, base, yaw, 0.0);
+                    broadcast_move_and_rotation(&world, entity.as_ref(), next, yaw, 0.0);
                 } else {
-                    let path = compute_path(&world, from, goal).into();
+                    let mut path: VecDeque<GridPos> = compute_path(&world, from, goal).into();
+                    advance_along_path(&world, entity.as_ref(), from, goal, speed, &mut path);
                     set_agent_task(&tag_key, &agent_name, Some(AgentTask::MoveTo { goal, speed, path }));
                 }
                 NpcAck::ok(cmd_name, Some(uuid_str))
@@ -1067,6 +1128,10 @@ fn handle_command(server: &Arc<Server>, cmd: &NpcCommand, peer: SocketAddr) -> N
             let Some(player_name) = cmd.player.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
                 return NpcAck::err(cmd_name, Some(uuid_str), "missing player");
             };
+            if let Some(m) = entity.cast_any().downcast_ref::<MannequinEntity>() {
+                m.set_immovable(false);
+            }
+            base.set_has_no_gravity(false);
             let player_uuid = cmd.player_uuid.as_deref().and_then(|s| Uuid::parse_str(s.trim()).ok());
             set_agent_task(
                 &tag_key,
@@ -1088,6 +1153,10 @@ fn handle_command(server: &Arc<Server>, cmd: &NpcCommand, peer: SocketAddr) -> N
             let Some(target_name) = cmd.player.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
                 return NpcAck::err(cmd_name, Some(uuid_str), "missing player");
             };
+            if let Some(m) = entity.cast_any().downcast_ref::<MannequinEntity>() {
+                m.set_immovable(false);
+            }
+            base.set_has_no_gravity(false);
             set_agent_task(
                 &tag_key,
                 &agent_name,
@@ -1359,8 +1428,11 @@ fn handle_command(server: &Arc<Server>, cmd: &NpcCommand, peer: SocketAddr) -> N
                     tags.insert(format!("glb_{model_id}"));
                 }
                 if let Some(mannequin) = entity.cast_any().downcast_ref::<MannequinEntity>() {
-                    apply_model_fallback_skin(mannequin, &model_id);
+                    apply_model_fallback_skin(mannequin, base.entity_uuid, &model_id);
                 }
+                POCKET
+                    .models
+                    .replace_npc_uuid(&[], &base.entity_uuid.to_string(), &model_id);
                 POCKET.models.publish_npc_tags_now(server);
                 NpcAck::ok(cmd_name, Some(uuid_str))
             } else {
@@ -1433,23 +1505,36 @@ pub(crate) fn build_on_death_event(tag: &str, tags: &[String], name: &str) -> Va
 }
 
 fn emit_event(payload: &Value) {
+    let ev_type = payload.get("type").and_then(Value::as_str).unwrap_or("EVENT");
     let Some(sock) = EVENT_SOCK.as_ref() else {
+        warn!("[NPC_HOOK] cannot emit {ev_type}: EVENT_SOCK failed to bind");
         return;
     };
     let dst = {
-        let Ok(state) = HOOK_STATE.lock() else {
+        let Ok(mut state) = HOOK_STATE.lock() else {
             return;
         };
         match state.subscriber {
             Some((addr, ts)) if ts.elapsed() < SUBSCRIBER_TTL => addr,
             _ => {
                 HAS_SUBSCRIBER.store(false, Ordering::Relaxed);
+                let should_warn = state
+                    .last_no_sub_warn
+                    .is_none_or(|t| t.elapsed() >= Duration::from_secs(15));
+                if should_warn {
+                    state.last_no_sub_warn = Some(Instant::now());
+                    warn!("[NPC_HOOK] {ev_type} not delivered: no active relay subscriber on 127.0.0.1:19150");
+                }
                 return;
             }
         }
     };
-    if let Ok(bytes) = serde_json::to_vec(payload) {
-        let _ = sock.send_to(&bytes, dst);
+    match serde_json::to_vec(payload) {
+        Ok(bytes) => match sock.send_to(&bytes, dst) {
+            Ok(n) => info!("[NPC_HOOK] emitted {ev_type} -> {dst} ({n}B)"),
+            Err(e) => warn!("[NPC_HOOK] failed sending {ev_type} -> {dst}: {e}"),
+        },
+        Err(e) => warn!("[NPC_HOOK] failed encoding {ev_type}: {e}"),
     }
 }
 
@@ -1495,11 +1580,17 @@ fn respawn_agent_entity(
         })
         .cloned()
         .collect();
+    let old_uuids: Vec<String> = existing
+        .iter()
+        .map(|e| e.get_entity().entity_uuid.to_string())
+        .collect();
     for old in existing {
         world.remove_entity(old.as_ref());
     }
 
-    let entity = from_type(&EntityType::MANNEQUIN, pos, &world, Uuid::new_v4());
+    let new_uuid = Uuid::new_v4();
+    let model_id = normalize_model_tag(model_tag).unwrap_or_else(|| "chisa".to_owned());
+    let entity = from_type(&EntityType::MANNEQUIN, pos, &world, new_uuid);
     {
         let base = entity.get_entity();
         base.set_rotation(0.0, 0.0);
@@ -1510,37 +1601,63 @@ fn respawn_agent_entity(
         base.set_silent(true);
         if let Ok(mut tags) = base.scoreboard_tags.lock() {
             tags.insert(tag.to_owned());
-            if !model_tag.is_empty() {
-                let normalized = if model_tag.starts_with("glb_") {
-                    model_tag.to_owned()
-                } else {
-                    format!("glb_{model_tag}")
-                };
-                tags.insert(normalized);
+            if !model_id.is_empty() {
+                tags.insert(format!("glb_{model_id}"));
             }
         }
     }
     if let Some(mannequin) = entity.cast_any().downcast_ref::<MannequinEntity>() {
         mannequin.set_immovable(!movable);
-        let model_id = normalize_model_tag(model_tag).unwrap_or_else(|| "chisa".to_owned());
-        apply_model_fallback_skin(mannequin, &model_id);
+        apply_model_fallback_skin(mannequin, new_uuid, &model_id);
     }
-    world.spawn_entity(entity);
+    if !world.spawn_entity(entity) {
+        warn!(
+            "[NPC_HOOK] respawn failed: world.spawn_entity returned false for {name} (glb_{model_id}) at ({:.1}, {:.1}, {:.1})",
+            pos.x, pos.y, pos.z
+        );
+        return Err(format!(
+            "chunk not loaded or spawn cancelled for {name} at ({:.1}, {:.1}, {:.1})",
+            pos.x, pos.y, pos.z
+        ));
+    }
+    POCKET
+        .models
+        .replace_npc_uuid(&old_uuids, &new_uuid.to_string(), &model_id);
     POCKET.models.publish_npc_tags_now(server);
-    Ok(format!("Respawned {name} ({model_tag}) at ({:.1}, {:.1}, {:.1}).", pos.x, pos.y, pos.z))
+    info!(
+        "[NPC_HOOK] respawned {name} (glb_{model_id}) uuid={new_uuid} at ({:.1}, {:.1}, {:.1}) movable={movable} invulnerable={invulnerable}",
+        pos.x, pos.y, pos.z
+    );
+    Ok(format!(
+        "Respawned {name} (glb_{model_id}) uuid={new_uuid} at ({:.1}, {:.1}, {:.1}).",
+        pos.x, pos.y, pos.z
+    ))
 }
 
-fn apply_model_fallback_skin(mannequin: &MannequinEntity, model_id: &str) {
+fn apply_model_fallback_skin(mannequin: &MannequinEntity, entity_uuid: Uuid, model_id: &str) {
+    let assigned_user = POCKET.models.assigned_username_for_model(model_id);
+    let fallback_user = POCKET.models.fallback_username(model_id);
     let skin_override = POCKET.models.fallback_skin(model_id).or_else(|| {
-        POCKET
-            .models
-            .fallback_username(model_id)
-            .and_then(|u| POCKET.skins.get(&u))
+        assigned_user
+            .as_deref()
+            .and_then(|u| POCKET.skins.get(u))
+            .or_else(|| fallback_user.as_deref().and_then(|u| POCKET.skins.get(u)))
     });
     let mut profile = mannequin.get_profile();
-    if profile.name.is_none() {
-        profile.name = Some("FreedomGuide".to_owned());
-    }
+    // Always bind profile.id == entity_uuid and profile.name to the models_db.json username
+    // (e.g. "ChisaGuide" for "chisa") so both v3.0.7/v3.0.8 and newer clients resolve the 3D .glb.
+    profile.id = Some(uuid_to_i32_array(entity_uuid));
+    profile.name = Some(
+        assigned_user
+            .or(fallback_user)
+            .unwrap_or_else(|| {
+                if model_id.eq_ignore_ascii_case("chisa") {
+                    "ChisaGuide".to_owned()
+                } else {
+                    "FreedomGuide".to_owned()
+                }
+            }),
+    );
     if profile.model.is_none() {
         profile.model = Some("slim".to_owned());
     }
@@ -1555,6 +1672,45 @@ fn apply_model_fallback_skin(mannequin: &MannequinEntity, model_id: &str) {
         let _ = ProfileImpl::default();
     }
     mannequin.set_profile(profile);
+}
+
+fn broadcast_move_and_rotation(
+    world: &Arc<World>,
+    entity: &dyn EntityBase,
+    new_pos: Vector3<f64>,
+    yaw: f32,
+    pitch: f32,
+) {
+    let base = entity.get_entity();
+    entity.teleport(new_pos, Some(yaw), Some(pitch), world.clone());
+    broadcast_rotation(world, base, yaw, pitch);
+    let pos = base.pos.load();
+    let on_ground = base.on_ground.load(Ordering::Relaxed);
+    world.send_to_tracking_players(
+        base,
+        &CEntityPositionSync::new(
+            VarInt(base.entity_id),
+            pos,
+            base.velocity.load(),
+            yaw,
+            pitch,
+            yaw,
+            on_ground,
+        ),
+    );
+    let be_move = CMoveActorAbsolute {
+        actor_runtime_id: VarULong(base.entity_id as u64),
+        header: if on_ground {
+            CMoveActorAbsolute::FLAG_ON_GROUND
+        } else {
+            0
+        },
+        position: Vector3::new(pos.x as f32, pos.y as f32, pos.z as f32),
+        rotation_x: pack_degrees(pitch),
+        rotation_y: pack_degrees(yaw),
+        rotation_y_head: pack_degrees(yaw),
+    };
+    world.send_to_tracking_players_bedrock(base, &be_move);
 }
 
 fn broadcast_agent_chat(server: &Arc<Server>, speaker: &str, message: &str) {
@@ -1601,8 +1757,7 @@ fn advance_along_path(
     };
     let next = compute_step_position(from, target, Some(speed));
     let (yaw, _) = compute_look_angles(from, Vector3::new(target.x, from.y + EYE_HEIGHT_APPROX, target.z));
-    entity.teleport(next, Some(yaw), Some(0.0), world.clone());
-    broadcast_rotation(world, entity.get_entity(), yaw, 0.0);
+    broadcast_move_and_rotation(world, entity, next, yaw, 0.0);
 }
 
 fn compute_path(world: &World, from: Vector3<f64>, to: Vector3<f64>) -> Vec<GridPos> {

@@ -91,6 +91,7 @@ pub struct ModelStore {
     fallbacks: Mutex<HashMap<String, String>>,
     fallback_skins: Mutex<HashMap<String, SkinOverride>>,
     last_npc_json: Mutex<String>,
+    known_npcs: Mutex<BTreeMap<String, String>>,
     last_sigs: Mutex<(Option<FileSig>, Option<FileSig>, Option<FileSig>)>,
 }
 
@@ -212,6 +213,13 @@ fn load_fallback_skins(path: &str) -> HashMap<String, SkinOverride> {
     fallback_skins
 }
 
+fn load_npc_map(path: &str) -> BTreeMap<String, String> {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return BTreeMap::new();
+    };
+    serde_json::from_str::<BTreeMap<String, String>>(&raw).unwrap_or_default()
+}
+
 fn load_assignments(path: &str) -> HashMap<String, ModelAssignment> {
     let Ok(raw) = fs::read_to_string(path) else {
         return HashMap::new();
@@ -289,6 +297,7 @@ impl ModelStore {
             fallbacks: Mutex::new(fallbacks),
             fallback_skins: Mutex::new(fallback_skins),
             last_npc_json: Mutex::new(String::new()),
+            known_npcs: Mutex::new(load_npc_map(NPC_MODELS_PATH)),
             last_sigs: Mutex::new(sigs),
         }
     }
@@ -417,6 +426,38 @@ impl ModelStore {
     }
 
     #[must_use]
+    pub fn assigned_username_for_model(&self, model_id: &str) -> Option<String> {
+        let wanted = model_id.trim().to_ascii_lowercase();
+        let wanted = wanted.strip_prefix("glb_").unwrap_or(&wanted);
+        if wanted.is_empty() {
+            return None;
+        }
+        let guard = self
+            .assignments
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard
+            .values()
+            .find(|a| a.model_id.eq_ignore_ascii_case(wanted) && !a.username.trim().is_empty())
+            .map(|a| a.username.clone())
+    }
+
+    pub fn replace_npc_uuid(&self, old_uuids: &[String], new_uuid: &str, model_id: &str) {
+        let id = model_id.trim().to_ascii_lowercase();
+        let id = id.strip_prefix("glb_").unwrap_or(&id);
+        let mut known = self
+            .known_npcs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for old in old_uuids {
+            known.remove(old);
+        }
+        if !new_uuid.trim().is_empty() && is_valid_model_id(id) {
+            known.insert(new_uuid.trim().to_owned(), id.to_owned());
+        }
+    }
+
+    #[must_use]
     pub fn fallback_username(&self, model_id: &str) -> Option<String> {
         let key = model_id.trim().to_ascii_lowercase();
         self.fallbacks
@@ -502,8 +543,8 @@ impl ModelStore {
         self.publish_npc_tags_inner(server, false);
     }
 
-    fn publish_npc_tags_inner(&self, server: &Arc<Server>, protect_existing_on_empty: bool) {
-        let mut npcs: BTreeMap<String, String> = BTreeMap::new();
+    fn publish_npc_tags_inner(&self, server: &Arc<Server>, _protect_existing_on_empty: bool) {
+        let mut seen_loaded: BTreeMap<String, Option<String>> = BTreeMap::new();
         for world in server.worlds.load().iter() {
             let entities = world.entities.load();
             for entity in entities.iter() {
@@ -530,19 +571,34 @@ impl ModelStore {
                         found = Some(id.trim().to_ascii_lowercase());
                     }
                 }
-                if let Some(model_id) = found {
-                    npcs.insert(base.entity_uuid.to_string(), model_id);
-                }
+                seen_loaded.insert(base.entity_uuid.to_string(), found);
             }
         }
-        if npcs.is_empty()
-            && protect_existing_on_empty
-            && file_has_non_empty_json_object(NPC_MODELS_PATH)
-        {
-            return;
-        }
-        let Ok(json) = serde_json::to_string(&npcs) else {
-            return;
+        // Merge with known disk/runtime entries so unloading chunks (0 players online)
+        // NEVER wipes `data/models_npcs.json` back to `{}`.
+        let json = {
+            let mut known = self
+                .known_npcs
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if known.is_empty() && file_has_non_empty_json_object(NPC_MODELS_PATH) {
+                *known = load_npc_map(NPC_MODELS_PATH);
+            }
+            for (uuid, maybe_model) in seen_loaded {
+                match maybe_model {
+                    Some(model_id) => {
+                        known.insert(uuid, model_id);
+                    }
+                    None => {
+                        // Only drop an entry if that exact entity IS loaded without any glb_ tag.
+                        known.remove(&uuid);
+                    }
+                }
+            }
+            let Ok(encoded) = serde_json::to_string(&*known) else {
+                return;
+            };
+            encoded
         };
         let mut last = self
             .last_npc_json

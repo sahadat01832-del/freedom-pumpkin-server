@@ -611,12 +611,17 @@ impl SkyPortalManager {
             })
             .cloned()
             .collect();
+        let old_uuids: Vec<String> = existing
+            .iter()
+            .map(|e| e.get_entity().entity_uuid.to_string())
+            .collect();
         for old in existing {
             world.remove_entity(old.as_ref());
         }
 
+        let new_uuid = Uuid::new_v4();
         let pos = Vector3::new(cfg.npc.x, cfg.npc.y, cfg.npc.z);
-        let entity = from_type(&EntityType::MANNEQUIN, pos, &world, Uuid::new_v4());
+        let entity = from_type(&EntityType::MANNEQUIN, pos, &world, new_uuid);
         {
             let base = entity.get_entity();
             base.set_rotation(cfg.npc.yaw, 0.0);
@@ -632,19 +637,22 @@ impl SkyPortalManager {
                 }
             }
         }
+        let model_id = cfg
+            .npc
+            .model_tag
+            .trim()
+            .strip_prefix("glb_")
+            .unwrap_or(cfg.npc.model_tag.trim())
+            .to_owned();
         if let Some(mannequin) = entity.cast_any().downcast_ref::<MannequinEntity>() {
             mannequin.set_immovable(true);
-            let model_id = cfg
-                .npc
-                .model_tag
-                .trim()
-                .strip_prefix("glb_")
-                .unwrap_or(cfg.npc.model_tag.trim());
-            let skin_override = super::POCKET.models.fallback_skin(model_id).or_else(|| {
-                super::POCKET
-                    .models
-                    .fallback_username(model_id)
-                    .and_then(|u| super::POCKET.skins.get(&u))
+            let assigned_user = super::POCKET.models.assigned_username_for_model(&model_id);
+            let fallback_user = super::POCKET.models.fallback_username(&model_id);
+            let skin_override = super::POCKET.models.fallback_skin(&model_id).or_else(|| {
+                assigned_user
+                    .as_deref()
+                    .and_then(|u| super::POCKET.skins.get(u))
+                    .or_else(|| fallback_user.as_deref().and_then(|u| super::POCKET.skins.get(u)))
             });
             let mut properties = Vec::new();
             if let Some(ov) = skin_override {
@@ -654,9 +662,20 @@ impl SkyPortalManager {
                     signature: ov.signature,
                 });
             }
+            let v = new_uuid.as_u128();
+            let id_ints = [
+                (v >> 96) as i32,
+                (v >> 64) as i32,
+                (v >> 32) as i32,
+                v as i32,
+            ];
             mannequin.set_profile(ProfileImpl {
-                name: Some("FreedomGuide".to_owned()),
-                id: None,
+                name: Some(
+                    assigned_user
+                        .or(fallback_user)
+                        .unwrap_or_else(|| "ChisaGuide".to_owned()),
+                ),
+                id: Some(id_ints),
                 properties,
                 texture: None,
                 cape: None,
@@ -664,10 +683,18 @@ impl SkyPortalManager {
                 model: Some("slim".to_owned()),
             });
         }
-        world.spawn_entity(entity);
+        if !world.spawn_entity(entity) {
+            return Err(format!(
+                "Failed to spawn {} at ({:.1}, {:.1}, {:.1}) — chunk may be unloaded.",
+                cfg.npc.name, cfg.npc.x, cfg.npc.y, cfg.npc.z
+            ));
+        }
+        super::POCKET
+            .models
+            .replace_npc_uuid(&old_uuids, &new_uuid.to_string(), &model_id);
         super::POCKET.models.publish_npc_tags_now(server);
         Ok(format!(
-            "Spawned {} ({}) at ({:.1}, {:.1}, {:.1}).",
+            "Spawned {} ({}) uuid={new_uuid} at ({:.1}, {:.1}, {:.1}).",
             cfg.npc.name, cfg.npc.model_tag, cfg.npc.x, cfg.npc.y, cfg.npc.z
         ))
     }
