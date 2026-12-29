@@ -9,6 +9,7 @@ pub mod events;
 pub mod features;
 pub mod model3d;
 pub mod multiversion;
+pub mod npc_agent;
 pub mod npc_hook;
 pub mod pregen;
 pub mod security;

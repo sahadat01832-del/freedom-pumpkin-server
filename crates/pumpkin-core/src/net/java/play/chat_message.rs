@@ -103,6 +103,7 @@ impl JavaClient {
                     server.broadcast_editioned(&je_packet, &be_packet);
                 }
                 crate::pocket::features::dispatch_chat(server, player, &message);
+                crate::pocket::npc_hook::on_player_chat(server, player, &message);
             }
         }}
     }

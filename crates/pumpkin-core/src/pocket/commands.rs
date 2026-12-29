@@ -12,6 +12,11 @@ use crate::command::node::dispatcher::CommandDispatcher;
 use crate::command::node::{CommandExecutor, CommandExecutorResult};
 use crate::entity::EntityBase;
 use crate::pocket::POCKET;
+use crate::pocket::npc_agent::{
+    DEFAULT_AI_AGENTS_PATH, DEFAULT_AI_STATUS_PATH, is_verified_op_entry, load_agents_config,
+    now_epoch, parse_duration_minutes, read_status_summary, update_enabled_atomic,
+};
+use crate::pocket::npc_hook;
 use crate::pocket::security::PinCheckOutcome;
 use crate::pocket::smp::SavedHome;
 
@@ -749,6 +754,185 @@ impl CommandExecutor for SkyPortalReloadExecutor {
     }
 }
 
+/// Strict OP-only guard for `/ai`: allows Console or players verified in BOTH
+/// runtime `permission_lvl >= 3` AND `ops.json` (`operator_config`) `level >= 3`.
+fn ensure_ai_op(context: &CommandContext) -> bool {
+    if let Some(player) = context.source.as_player() {
+        let perm_lvl = player.permission_lvl.load() as u8;
+        let op_lvl = context
+            .server()
+            .data
+            .operator_config
+            .read()
+            .ok()
+            .and_then(|cfg| cfg.get_entry(&player.gameprofile.id).map(|e| e.level as u8));
+        if !is_verified_op_entry(perm_lvl, op_lvl, PermissionLvl::Three as u8) {
+            player.send_system_message(&TextComponent::text(
+                "§cPermission denied: /ai is strictly OP-only (ops.json level 3+).",
+            ));
+            return false;
+        }
+        return true;
+    }
+    if matches!(
+        context.source.output,
+        crate::command::CommandSender::Console
+    ) {
+        return true;
+    }
+    context.source.send_feedback(
+        TextComponent::text("§cPermission denied: /ai is strictly OP-only (console or OP level 3+)."),
+        false,
+    );
+    false
+}
+
+struct AiStatusExecutor;
+impl CommandExecutor for AiStatusExecutor {
+    fn execute(&self, context: &CommandContext) -> CommandExecutorResult {
+        if !ensure_ai_op(context) {
+            return Ok(0);
+        }
+        let cfg_path = std::path::Path::new(DEFAULT_AI_AGENTS_PATH);
+        let status_path = std::path::Path::new(DEFAULT_AI_STATUS_PATH);
+        let cfg = load_agents_config(cfg_path);
+        let effective = cfg.is_effectively_enabled();
+        let remaining = if cfg.enabled && cfg.auto_off_at_epoch > 0 {
+            let secs = (cfg.auto_off_at_epoch - now_epoch()).max(0);
+            format!("{}m{}s", secs / 60, secs % 60)
+        } else {
+            "no limit".to_owned()
+        };
+        let mut msg = format!(
+            "§6[Freedom AI] §fenabled={} (timer: §e{}§f) | agents={}\n§7Hook: §f{}",
+            if effective { "§aON" } else { "§cOFF" },
+            remaining,
+            cfg.agents.len(),
+            npc_hook::runtime_status_summary(),
+        );
+        if let Some(st) = read_status_summary(status_path) {
+            let provider = st
+                .get("active_provider")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("none");
+            let mode = st
+                .get("active_mode")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("none");
+            let online = st
+                .get("agents_online")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0);
+            let last_err = st
+                .get("last_error")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            msg.push_str(&format!(
+                "\n§7Relay: §fmode={mode} provider={provider} online={online}"
+            ));
+            if !last_err.is_empty() {
+                msg.push_str(&format!("\n§cLast error: §f{last_err}"));
+            }
+        }
+        context.source.send_feedback(TextComponent::text(msg), false);
+        Ok(1)
+    }
+}
+
+struct AiOnExecutor;
+impl CommandExecutor for AiOnExecutor {
+    fn execute(&self, context: &CommandContext) -> CommandExecutorResult {
+        if !ensure_ai_op(context) {
+            return Ok(0);
+        }
+        let duration_arg = StringArgumentType::get(context, "duration").unwrap_or("");
+        let (auto_off, label) = if duration_arg.trim().is_empty() {
+            (0i64, "no limit".to_owned())
+        } else {
+            let Some(mins) = parse_duration_minutes(duration_arg) else {
+                context.source.send_feedback(
+                    TextComponent::text("§cUsage: /ai on [minutes]m (e.g. /ai on 30m, /ai on 2h)"),
+                    false,
+                );
+                return Ok(0);
+            };
+            let epoch = now_epoch() + i64::from(mins) * 60;
+            (epoch, format!("{mins}m"))
+        };
+        let path = std::path::Path::new(DEFAULT_AI_AGENTS_PATH);
+        match update_enabled_atomic(path, true, auto_off) {
+            Ok(_) => {
+                context.source.send_feedback(
+                    TextComponent::text(format!(
+                        "§a[Freedom AI] Enabled (§e{label}§a). Relay hot-reloads within ~3s."
+                    )),
+                    true,
+                );
+                Ok(1)
+            }
+            Err(e) => {
+                context.source.send_feedback(
+                    TextComponent::text(format!("§c[Freedom AI] Failed to save config: {e}")),
+                    false,
+                );
+                Ok(0)
+            }
+        }
+    }
+}
+
+struct AiOffExecutor;
+impl CommandExecutor for AiOffExecutor {
+    fn execute(&self, context: &CommandContext) -> CommandExecutorResult {
+        if !ensure_ai_op(context) {
+            return Ok(0);
+        }
+        let path = std::path::Path::new(DEFAULT_AI_AGENTS_PATH);
+        match update_enabled_atomic(path, false, 0) {
+            Ok(_) => {
+                context.source.send_feedback(
+                    TextComponent::text("§e[Freedom AI] Disabled. Relay stops AI within ~3s."),
+                    true,
+                );
+                Ok(1)
+            }
+            Err(e) => {
+                context.source.send_feedback(
+                    TextComponent::text(format!("§c[Freedom AI] Failed to save config: {e}")),
+                    false,
+                );
+                Ok(0)
+            }
+        }
+    }
+}
+
+struct AiRespawnExecutor;
+impl CommandExecutor for AiRespawnExecutor {
+    fn execute(&self, context: &CommandContext) -> CommandExecutorResult {
+        if !ensure_ai_op(context) {
+            return Ok(0);
+        }
+        let target = StringArgumentType::get(context, "agent")
+            .ok()
+            .filter(|s| !s.trim().is_empty());
+        match npc_hook::respawn_agent_by_id_or_default(context.server(), target) {
+            Ok(msg) => {
+                context
+                    .source
+                    .send_feedback(TextComponent::text(format!("§a[Freedom AI] {msg}")), true);
+                Ok(1)
+            }
+            Err(e) => {
+                context
+                    .source
+                    .send_feedback(TextComponent::text(format!("§c[Freedom AI] {e}")), false);
+                Ok(0)
+            }
+        }
+    }
+}
+
 pub fn register(dispatcher: &mut CommandDispatcher, registry: &PermissionRegistry) {
     for (perm, desc, def) in [
         (
@@ -784,6 +968,11 @@ pub fn register(dispatcher: &mut CommandDispatcher, registry: &PermissionRegistr
         (
             "pumpkinpocket:command.skyportal",
             "Manage Sky Spawn two-way portal, exit safe zone, and guide NPC",
+            PermissionDefault::Op(PermissionLvl::Three),
+        ),
+        (
+            "pumpkinpocket:command.ai",
+            "Control Freedom SMP AI agents (/ai on|off|status|respawn)",
             PermissionDefault::Op(PermissionLvl::Three),
         ),
     ] {
@@ -878,6 +1067,23 @@ pub fn register(dispatcher: &mut CommandDispatcher, registry: &PermissionRegistr
                     argument("blocks", StringArgumentType::SingleWord)
                         .executes(SkyPortalRadiusExecutor),
                 ),
+            ),
+    );
+    dispatcher.register(
+        command("ai", "OP-only Freedom SMP AI agent controls.")
+            .requires("pumpkinpocket:command.ai")
+            .executes(AiStatusExecutor)
+            .then(literal("status").executes(AiStatusExecutor))
+            .then(
+                literal("on")
+                    .executes(AiOnExecutor)
+                    .then(argument("duration", StringArgumentType::SingleWord).executes(AiOnExecutor)),
+            )
+            .then(literal("off").executes(AiOffExecutor))
+            .then(
+                literal("respawn")
+                    .executes(AiRespawnExecutor)
+                    .then(argument("agent", StringArgumentType::SingleWord).executes(AiRespawnExecutor)),
             ),
     );
 }

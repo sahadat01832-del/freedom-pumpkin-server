@@ -114,6 +114,33 @@ fn set_world_readable(path: &str) {
     let _ = path;
 }
 
+fn preserve_app_ownership(target: &str, tmp: &str) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        const APP_UID: u32 = 10233;
+        let parent = Path::new(target)
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty());
+        let (uid, gid) = match fs::metadata(target)
+            .or_else(|_| parent.map_or_else(|| fs::metadata("."), fs::metadata))
+        {
+            Ok(meta) => {
+                let u = meta.uid();
+                let g = meta.gid();
+                (
+                    if u != 0 { u } else { APP_UID },
+                    if g != 0 { g } else { APP_UID },
+                )
+            }
+            Err(_) => (APP_UID, APP_UID),
+        };
+        let _ = std::os::unix::fs::chown(tmp, Some(uid), Some(gid));
+    }
+    #[cfg(not(unix))]
+    let _ = (target, tmp);
+}
+
 fn write_atomic(path: &str, json: &str) -> bool {
     let p = Path::new(path);
     if let Some(parent) = p.parent()
@@ -124,6 +151,7 @@ fn write_atomic(path: &str, json: &str) -> bool {
     let tmp = format!("{path}.tmp");
     if fs::write(&tmp, json).is_ok() {
         set_world_readable(&tmp);
+        preserve_app_ownership(path, &tmp);
         if fs::rename(&tmp, path).is_ok() {
             return true;
         }
@@ -131,6 +159,7 @@ fn write_atomic(path: &str, json: &str) -> bool {
     }
     if fs::write(path, json).is_ok() {
         set_world_readable(path);
+        preserve_app_ownership(path, path);
         return true;
     }
     false

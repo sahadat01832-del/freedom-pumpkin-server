@@ -3326,6 +3326,9 @@ impl LivingEntity {
             .compare_exchange(false, true, Relaxed, Relaxed)
             .is_ok()
         {
+            if let Some(server) = world.server.upgrade() {
+                crate::pocket::npc_hook::on_entity_death(&server, &*dyn_self);
+            }
             if let Some(mob) = dyn_self.get_mob() {
                 mob.on_die(cause.or(source));
             }
@@ -4889,6 +4892,21 @@ impl LivingEntity {
             || self.health.load() <= 0.0
             || self.dead.load(Relaxed)
         {
+            if crate::pocket::npc_hook::is_event_subscribed()
+                && self.health.load() > 0.0
+                && !self.dead.load(Relaxed)
+                && cause.or(source).and_then(EntityBase::get_player).is_some()
+                && let Some(server) = self.entity.world.load().server.upgrade()
+            {
+                crate::pocket::npc_hook::on_entity_hurt(
+                    &server,
+                    caller,
+                    cause.or(source),
+                    0.0,
+                    self.health.load(),
+                    true,
+                );
+            }
             return false;
         }
         // Cancel PvP inside the Survival Exit Portal Safe Zone or Sky Island Spawn.
@@ -5215,6 +5233,14 @@ impl LivingEntity {
                     &attacker_name,
                     dmg_to_health,
                     damage_type.message_id,
+                );
+                crate::pocket::npc_hook::on_entity_hurt(
+                    &server,
+                    caller,
+                    cause.or(source),
+                    dmg_to_health,
+                    new_health,
+                    false,
                 );
             }
             if let Some(player) = caller.get_player() {
