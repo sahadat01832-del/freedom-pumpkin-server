@@ -850,15 +850,31 @@ pub fn write_wandering_trader(
 ) -> Result<(), WorldInfoError> {
     let dir = ensure_minecraft_data_dir(level_folder)?;
     let path = dir.join("wandering_trader.dat");
-    let file = File::create(&path)?;
+    let temporary = dir.join(format!(
+        "wandering_trader.dat.{}.tmp",
+        uuid::Uuid::new_v4()
+    ));
     let mut data_comp = NbtCompound::new();
     data_comp.put_int("spawn_delay", data.spawn_delay);
     data_comp.put_int("spawn_chance", data.spawn_chance);
     let mut root = NbtCompound::new();
     root.put_int("DataVersion", data.data_version);
     root.put_compound("data", data_comp);
-    pumpkin_nbt::nbt_compress::write_gzip_compound_tag(root, BufWriter::new(file))
-        .map_err(|e| WorldInfoError::SerializationError(e.to_string()))
+    let write_result = (|| -> Result<(), WorldInfoError> {
+        let file = File::create(&temporary)?;
+        let mut writer = BufWriter::new(file);
+        pumpkin_nbt::nbt_compress::write_gzip_compound_tag(root, &mut writer)
+            .map_err(|e| WorldInfoError::SerializationError(e.to_string()))?;
+        writer.flush()?;
+        writer.get_ref().sync_all()?;
+        drop(writer);
+        fs::rename(&temporary, &path)?;
+        Ok(())
+    })();
+    if write_result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    write_result
 }
 
 pub fn write_custom_boss_events_stub(

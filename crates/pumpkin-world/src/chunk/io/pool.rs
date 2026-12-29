@@ -17,8 +17,9 @@ use std::sync::OnceLock;
 use rayon::ThreadPool;
 use tracing::warn;
 
-/// Fewest `ChunkIO` threads by default, for machines with few cores.
-const MIN_IO_THREADS: usize = 16;
+/// Fewest `ChunkIO` threads by default; CPU count is used when it is higher.
+/// Keeping this small avoids spawning 16 mostly-idle blocking threads on low-end phones.
+const MIN_IO_THREADS: usize = 4;
 
 /// `None` when the pool failed to start; disk work then runs on the global pool.
 static IO_POOL: OnceLock<Option<ThreadPool>> = OnceLock::new();

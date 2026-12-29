@@ -112,6 +112,11 @@ pub fn mask_buried_palette(palette: &BlockPalette, section_base_y: i32) -> Optio
     if matches!(palette, BlockPalette::Homogeneous(_)) {
         return None;
     }
+    // Most sections have no sensitive blocks at all. Checking the section palette first
+    // avoids millions of per-block lookups on the chunk encode hot path.
+    if !palette.contains_matching(is_sensitive) {
+        return None;
+    }
     let mut cloned: Option<BlockPalette> = None;
 
     for y in 1..15usize {

@@ -10,18 +10,15 @@ fn accept_teleport(
     pending: &mut Option<(VarInt, Vector3<f64>)>,
     id: VarInt,
     last_id: i32,
-) -> Result<Option<Vector3<f64>>, &'static str> {
+) -> Option<Vector3<f64>> {
     if id.0 != last_id
         || pending
             .as_ref()
             .is_some_and(|(expected, _)| *expected != id)
     {
-        return Ok(None);
+        return None;
     }
-    pending
-        .take()
-        .map(|(_, position)| Some(position))
-        .ok_or("Send Teleport confirm, but we did not teleport")
+    pending.take().map(|(_, position)| position)
 }
 
 impl JavaClient {
@@ -36,8 +33,8 @@ impl JavaClient {
                 confirm.teleport_id,
                 player.teleport_id_count.load(Ordering::Relaxed),
             ) {
-                Ok(None) => return,
-                Ok(Some(position))
+                None => return,
+                Some(position)
                     if !confirm.position.x.is_nan()
                         && !confirm.position.y.is_nan()
                         && !confirm.position.z.is_nan()
@@ -78,20 +75,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn mismatched_acks_are_ignored_and_matching_acks_require_a_pending_teleport() {
+    fn mismatched_and_duplicate_acks_are_ignored() {
         let destination = Vector3::new(5.5, 64.0, 0.5);
         let mut pending = Some((VarInt(3), destination));
         for id in [1, 2, 4] {
-            assert_eq!(accept_teleport(&mut pending, VarInt(id), 3), Ok(None));
+            assert_eq!(accept_teleport(&mut pending, VarInt(id), 3), None);
             assert_eq!(pending, Some((VarInt(3), destination)));
         }
         assert_eq!(
             accept_teleport(&mut pending, VarInt(3), 3),
-            Ok(Some(destination))
+            Some(destination)
         );
         assert!(pending.is_none());
-        assert_eq!(accept_teleport(&mut pending, VarInt(2), 3), Ok(None));
-        assert!(accept_teleport(&mut pending, VarInt(3), 3).is_err());
+        // A late duplicate confirmation of the same id must not kick the player.
+        assert_eq!(accept_teleport(&mut pending, VarInt(3), 3), None);
+        assert_eq!(accept_teleport(&mut pending, VarInt(2), 3), None);
     }
 }
 

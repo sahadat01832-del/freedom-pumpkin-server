@@ -205,6 +205,7 @@ pub struct WorldgenPhaseSnapshot {
     stage: StagedChunkEnum,
     block_entity_count: usize,
     entity_count: usize,
+    template_entity_count: usize,
     fluid_tick_count: usize,
     vanilla_cache: Option<VanillaPhaseCache>,
 }
@@ -219,6 +220,7 @@ pub struct VanillaFeatureEdits {
     blocks: Vec<((i32, i32, i32), BlockStateId)>,
     block_entities: Vec<NbtCompound>,
     entities: Vec<NbtCompound>,
+    template_entities: Vec<(NbtCompound, bool)>,
     fluid_ticks: Vec<ScheduledTick<&'static Fluid>>,
     stage: StagedChunkEnum,
 }
@@ -241,6 +243,7 @@ impl WorldgenPhaseSnapshot {
             stage: chunk.stage,
             block_entity_count: chunk.pending_block_entities.len(),
             entity_count: chunk.pending_structure_entities.len(),
+            template_entity_count: chunk.pending_template_entities.len(),
             fluid_tick_count: chunk.fluid_ticks.len(),
             vanilla_cache: None,
         }
@@ -291,6 +294,7 @@ impl WorldgenPhaseSnapshot {
         VanillaFeatureCheckpoint {
             block_entities: block_entity_count,
             entities: chunk.pending_structure_entities.len(),
+            template_entities: chunk.pending_template_entities.len(),
             fluid_ticks: chunk.fluid_ticks.len(),
         }
     }
@@ -325,6 +329,9 @@ impl WorldgenPhaseSnapshot {
             .pending_block_entities
             .truncate(self.block_entity_count);
         chunk.pending_structure_entities.truncate(self.entity_count);
+        chunk
+            .pending_template_entities
+            .truncate(self.template_entity_count);
         chunk.fluid_ticks.truncate(self.fluid_tick_count);
         if let Some(cache) = self.vanilla_cache {
             chunk.surface_height_cache = cache.surface_height_cache;
@@ -341,6 +348,9 @@ impl WorldgenPhaseSnapshot {
             }
             chunk.pending_block_entities.extend(vanilla.block_entities);
             chunk.pending_structure_entities.extend(vanilla.entities);
+            chunk
+                .pending_template_entities
+                .extend(vanilla.template_entities);
             chunk.fluid_ticks.extend(vanilla.fluid_ticks);
             chunk.stage = vanilla.stage;
         }
@@ -359,6 +369,7 @@ struct VanillaFeatureWrites {
 pub struct VanillaFeatureCheckpoint {
     block_entities: usize,
     entities: usize,
+    template_entities: usize,
     fluid_ticks: usize,
 }
 
@@ -382,6 +393,8 @@ impl VanillaFeatureCheckpoint {
                 .collect(),
             block_entities,
             entities: chunk.pending_structure_entities[self.entities..].to_vec(),
+            template_entities: chunk.pending_template_entities[self.template_entities..]
+                .to_vec(),
             fluid_ticks: chunk.fluid_ticks[self.fluid_ticks..].to_vec(),
             stage: chunk.stage,
         }
@@ -553,6 +566,20 @@ impl ProtoChunk {
                 entities.into_iter().map(NbtTag::Compound).collect(),
             );
         }
+        let template_entities = std::mem::take(&mut self.pending_template_entities);
+        if !template_entities.is_empty() {
+            let entries = template_entities
+                .into_iter()
+                .map(|(entity, finalize)| {
+                    let mut wrapper = NbtCompound::new();
+                    wrapper.put_compound("entity", entity);
+                    wrapper.put_bool("finalize", finalize);
+                    NbtTag::Compound(wrapper)
+                })
+                .collect();
+            self.preserved_tags
+                .put_list("PumpkinTemplateEntities", entries);
+        }
     }
 
     #[must_use]
@@ -618,6 +645,24 @@ impl ProtoChunk {
                 .filter_map(|tag| match tag {
                     NbtTag::Compound(entity) => Some(entity),
                     _ => None,
+                })
+                .collect();
+        }
+        if saved_stage < StagedChunkEnum::Spawn
+            && let Some(NbtTag::List(entities)) = proto_chunk
+                .preserved_tags
+                .child_tags
+                .remove("PumpkinTemplateEntities")
+        {
+            proto_chunk.pending_template_entities = entities
+                .into_iter()
+                .filter_map(|tag| {
+                    let NbtTag::Compound(wrapper) = tag else {
+                        return None;
+                    };
+                    let entity = wrapper.get_compound("entity")?.clone();
+                    let finalize = wrapper.get_bool("finalize").unwrap_or(false);
+                    Some((entity, finalize))
                 })
                 .collect();
         }

@@ -156,6 +156,7 @@ async fn http_rpc_handler(
 async fn run_pocket_runtime_loop(server: Arc<Server>) {
     let mut night_triggered_day: i64 = -1;
     let mut tracked_event_bossbars: HashSet<String> = HashSet::new();
+    let mut last_deep_culling: Option<bool> = None;
     loop {
         tokio::select! {
             () = server.stop_token.cancelled() => break,
@@ -173,6 +174,40 @@ async fn run_pocket_runtime_loop(server: Arc<Server>) {
         }
 
         let pcfg = crate::pocket::POCKET.cfg();
+
+        // When the last surface player goes underground, deep-section culling stops.
+        // Chunks already sent with culled sections would stay fake stone, so resend the
+        // watched chunks once with fresh encoding.
+        let deep_culling_active = players.iter().all(|p| {
+            p.living_entity.entity.pos.load().y
+                >= f64::from(pcfg.anti_xray_player_surface_y)
+        });
+        if last_deep_culling == Some(true)
+            && !deep_culling_active
+            && pcfg.anti_xray_enabled
+        {
+            for player in &players {
+                let world = player.world();
+                world.encoded_chunk_cache.clear();
+                player.chunk_send_epoch.fetch_add(1, Ordering::Relaxed);
+                let watched: Vec<_> = player
+                    .watched_section
+                    .load()
+                    .all_chunks_within()
+                    .collect();
+                let mut sender = player
+                    .chunk_sender
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                for &pos in &watched {
+                    sender.unload_chunk(&player.client, pos);
+                }
+                for &pos in &watched {
+                    sender.enqueue_chunk(pos);
+                }
+            }
+        }
+        last_deep_culling = Some(deep_culling_active);
 
         // Enforce Master Custom Events toggle: OFF stops active events and clears bossbars.
         if !pcfg.events_enabled {

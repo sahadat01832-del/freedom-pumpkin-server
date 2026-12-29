@@ -188,6 +188,12 @@ fn pump_resume_preserves_worker_progress_and_queued_entities() {
         let mut entity = NbtCompound::new();
         entity.put_string("id", "minecraft:sheep".into());
         proto.add_structure_entity(entity.clone());
+        let mut villager = NbtCompound::new();
+        villager.put_string("id", "minecraft:villager".into());
+        proto.add_template_entity(villager.clone(), true);
+        let mut iron_golem = NbtCompound::new();
+        iron_golem.put_string("id", "minecraft:iron_golem".into());
+        proto.add_template_entity(iron_golem.clone(), false);
         let mut chunk = Chunk::Proto(Box::new(proto));
         chunk.upgrade_to_level_chunk(&Dimension::OVERWORLD, &LightingEngineConfig::Default);
         let Chunk::Level(data) = chunk else {
@@ -198,7 +204,17 @@ fn pump_resume_preserves_worker_progress_and_queued_entities() {
         let mut resumed = ProtoChunk::from_chunk_data(&loaded, &generator);
         assert_eq!(resumed.stage, stage);
         assert_eq!(resumed.take_pending_structure_entities(), [entity]);
+        assert_eq!(
+            resumed.take_pending_template_entities(),
+            vec![(villager, true), (iron_golem, false)]
+        );
         assert!(!resumed.preserved_tags.child_tags.contains_key("entities"));
+        assert!(
+            !resumed
+                .preserved_tags
+                .child_tags
+                .contains_key("PumpkinTemplateEntities")
+        );
     }
 }
 
