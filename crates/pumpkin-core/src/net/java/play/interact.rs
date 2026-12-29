@@ -117,6 +117,12 @@ impl JavaClient {
                                 return;
                             }
                             let before = stack.clone();
+                            crate::pocket::npc_hook::on_player_interact(
+                                server,
+                                player,
+                                event.target.as_ref(),
+                                &before,
+                            );
                             let native_interaction =
                                 event.target.interact_with_hand(player, &mut stack, hand);
                             let mut interacted = native_interaction

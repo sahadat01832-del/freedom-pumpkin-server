@@ -20,9 +20,11 @@ use std::time::{Duration, Instant};
 
 use pumpkin_data::Block;
 use pumpkin_data::damage::DamageType;
-use pumpkin_data::data_component_impl::{ProfileImpl, ProfileProperty};
+use pumpkin_data::data_component_impl::{EquipmentSlot, ProfileImpl, ProfileProperty};
 use pumpkin_data::dimension::Dimension;
 use pumpkin_data::entity::{EntityPose, EntityType};
+use pumpkin_data::item::Item;
+use pumpkin_data::item_stack::ItemStack;
 use pumpkin_protocol::bedrock::client::CMoveActorAbsolute;
 use pumpkin_protocol::bedrock::server::text::SText;
 use pumpkin_protocol::codec::var_int::VarInt;
@@ -70,7 +72,11 @@ const PLACE_COOLDOWN_TICKS: u64 = 4;
 const FOLLOW_REPATH_TICKS: u64 = 12;
 const AUTO_RESPAWN_DELAY: Duration = Duration::from_secs(2);
 const INVULN_HURT_EVENT_COOLDOWN: Duration = Duration::from_secs(2);
+const ON_POS_MIN_INTERVAL: Duration = Duration::from_millis(250); // Max ~4 Hz
+const ON_POS_MIN_DIST_SQ: f64 = 0.5 * 0.5;
+const INTERACT_EVENT_COOLDOWN: Duration = Duration::from_millis(500);
 const MAX_BLUEPRINT_STEPS: usize = 600;
+const GESTURE_PROPERTY_NAME: &str = "freedom_gesture";
 
 #[derive(Debug, Deserialize)]
 pub struct NpcCommand {
@@ -113,6 +119,10 @@ pub struct NpcCommand {
     pub block: Option<String>,
     #[serde(default)]
     pub item: Option<String>,
+    #[serde(default)]
+    pub count: Option<u32>,
+    #[serde(default)]
+    pub gesture: Option<String>,
     #[serde(default)]
     pub invulnerable: Option<bool>,
     #[serde(default)]
@@ -199,12 +209,26 @@ enum AgentTask {
     },
 }
 
+#[derive(Clone, Debug, Serialize)]
+struct HandItemState {
+    item: String,
+    count: u32,
+}
+
 #[derive(Clone, Debug)]
 struct AgentState {
     name: String,
     inv: AgentInventory,
     task: Option<AgentTask>,
+    mainhand: Option<HandItemState>,
+    offhand: Option<HandItemState>,
+    pose: String,
+    active_gesture: String,
     last_invuln_hurt_event: Option<Instant>,
+    last_interact_event: Option<Instant>,
+    last_emitted_pos: Option<Vector3<f64>>,
+    last_pos_emit: Option<Instant>,
+    last_attacker_pos: Option<Vector3<f64>>,
     last_eat: Option<Instant>,
 }
 
@@ -214,9 +238,44 @@ impl AgentState {
             name,
             inv: AgentInventory::with_starter_kit(),
             task: None,
+            mainhand: None,
+            offhand: None,
+            pose: "standing".to_owned(),
+            active_gesture: "none".to_owned(),
             last_invuln_hurt_event: None,
+            last_interact_event: None,
+            last_emitted_pos: None,
+            last_pos_emit: None,
+            last_attacker_pos: None,
             last_eat: None,
         }
+    }
+
+    fn hand_state_json(&self) -> Value {
+        let mh = self
+            .mainhand
+            .as_ref()
+            .map(|h| json!({"item": h.item, "count": h.count}))
+            .unwrap_or_else(|| json!({"item": "", "count": 0}));
+        let oh = self
+            .offhand
+            .as_ref()
+            .map(|h| json!({"item": h.item, "count": h.count}))
+            .unwrap_or_else(|| json!({"item": "", "count": 0}));
+        json!({
+            "mainhand": mh,
+            "offhand": oh,
+            "pose": self.pose,
+            "active_gesture": self.active_gesture,
+        })
+    }
+
+    fn mainhand_name(&self) -> &str {
+        self.mainhand.as_ref().map_or("bare_hand", |h| h.item.as_str())
+    }
+
+    fn offhand_name(&self) -> &str {
+        self.offhand.as_ref().map_or("empty", |h| h.item.as_str())
     }
 
     fn task_label(&self) -> &'static str {
@@ -255,6 +314,7 @@ static EVENT_SOCK: LazyLock<Option<StdUdpSocket>> = LazyLock::new(|| {
 static HAS_SUBSCRIBER: AtomicBool = AtomicBool::new(false);
 static HAS_ACTIVE_WORK: AtomicBool = AtomicBool::new(false);
 static TICK_SEQ: AtomicU64 = AtomicU64::new(0);
+static GESTURE_SEQ: AtomicU64 = AtomicU64::new(1);
 
 // ---------------------------------------------------------------------------
 // Public API for commands & hooks
@@ -454,7 +514,7 @@ pub fn on_entity_hurt(
                         m.set_immovable(false);
                     }
                     base.set_has_no_gravity(false);
-                    broadcast_move_and_rotation(&world, victim, step, yaw, pitch);
+                    let _ = try_step_safely(&world, victim, vpos, step, 0.45, yaw, pitch);
                 }
             }
         }
@@ -462,6 +522,26 @@ pub fn on_entity_hurt(
     } else {
         ("environment".to_owned(), "unknown".to_owned(), "nearby")
     };
+
+    let (mainhand_name, offhand_name) = {
+        let Ok(mut state) = HOOK_STATE.lock() else {
+            return;
+        };
+        let entry = state
+            .agents
+            .entry(tag.clone())
+            .or_insert_with(|| AgentState::new(agent.name.clone()));
+        if let Some(atk) = attacker {
+            entry.last_attacker_pos = Some(atk.get_entity().pos.load());
+        }
+        (entry.mainhand_name().to_owned(), entry.offhand_name().to_owned())
+    };
+    let hp_for_check = if remaining_hp > 0.0 {
+        remaining_hp
+    } else {
+        victim.get_living_entity().map_or(20.0, |l| l.health.load())
+    };
+    let can_fight_back = agent.free_will_actions && hp_for_check > 4.0;
 
     let ev = build_on_hurt_event(
         &tag,
@@ -472,6 +552,70 @@ pub fn on_entity_hurt(
         damage,
         remaining_hp,
         direction,
+        &mainhand_name,
+        &offhand_name,
+        can_fight_back,
+    );
+    emit_event(&ev);
+}
+
+/// Emits `ON_PLAYER_INTERACT` when a player right-clicks an active AI mannequin (Java or Bedrock).
+pub fn on_player_interact(
+    _server: &Arc<Server>,
+    player: &Arc<Player>,
+    target: &dyn EntityBase,
+    stack: &ItemStack,
+) {
+    if !HAS_SUBSCRIBER.load(Ordering::Relaxed) {
+        return;
+    }
+    let base = target.get_entity();
+    let tags: Vec<String> = base
+        .scoreboard_tags
+        .lock()
+        .map(|s| s.iter().cloned().collect())
+        .unwrap_or_default();
+    let has_name = (**base.custom_name.load()).is_some();
+    if tags.is_empty() && !has_name {
+        return;
+    }
+    let cfg = load_agents_config(Path::new(DEFAULT_AI_AGENTS_PATH));
+    let active = cfg.active_agents();
+    let Some(agent) = match_active_agent(&active, base, &tags) else {
+        return;
+    };
+    let tag = agent.effective_tag().to_owned();
+    {
+        let Ok(mut state) = HOOK_STATE.lock() else {
+            return;
+        };
+        let entry = state
+            .agents
+            .entry(tag.clone())
+            .or_insert_with(|| AgentState::new(agent.name.clone()));
+        if entry
+            .last_interact_event
+            .is_some_and(|t| t.elapsed() < INTERACT_EVENT_COOLDOWN)
+        {
+            return;
+        }
+        entry.last_interact_event = Some(Instant::now());
+    }
+    let ppos = player.living_entity.entity.pos.load();
+    let distance = dist_sq(ppos, base.pos.load()).sqrt();
+    let (hand_item, item_count) = if stack.is_empty() {
+        ("empty".to_owned(), 0u32)
+    } else {
+        (stack.item.registry_key.to_owned(), u32::from(stack.item_count))
+    };
+    let ev = build_on_player_interact_event(
+        &tag,
+        &tags,
+        &agent.name,
+        &player.gameprofile.name,
+        &hand_item,
+        item_count,
+        distance,
     );
     emit_event(&ev);
 }
@@ -712,8 +856,7 @@ fn step_agent_task(server: &Arc<Server>, tag: &str, tick: u64) {
                         cur_pos.y,
                         cur_pos.z - (tpos.z - cur_pos.z) * 0.4,
                     );
-                    let next = compute_step_position(cur_pos, away, Some(0.32));
-                    broadcast_move_and_rotation(&world, entity.as_ref(), next, yaw, pitch);
+                    let _ = try_step_safely(&world, entity.as_ref(), cur_pos, away, 0.32, yaw, pitch);
                     try_auto_eat(tag, living);
                     return_task(tag, cur_task, true);
                     return;
@@ -722,8 +865,8 @@ fn step_agent_task(server: &Arc<Server>, tag: &str, tick: u64) {
 
             let dsq = dist_sq(cur_pos, tpos);
             if dsq > MELEE_RANGE_SQ {
-                let step = compute_step_position(cur_pos, tpos, Some(0.32));
-                broadcast_move_and_rotation(&world, entity.as_ref(), step, yaw, pitch);
+                let mut chase_path: VecDeque<GridPos> = compute_path(&world, cur_pos, tpos).into();
+                advance_along_path(&world, entity.as_ref(), cur_pos, tpos, 0.32, &mut chase_path);
             } else {
                 // Lightweight strafe step + swing + melee hit on cooldown.
                 let dx = tpos.x - cur_pos.x;
@@ -732,19 +875,19 @@ fn step_agent_task(server: &Arc<Server>, tag: &str, tick: u64) {
                 let sx = -dz / len * 0.14 * *strafe_dir;
                 let sz = dx / len * 0.14 * *strafe_dir;
                 let strafe_pos = Vector3::new(cur_pos.x + sx, cur_pos.y, cur_pos.z + sz);
-                if is_standable_world(&world, GridPos::new(strafe_pos.x.floor() as i32, strafe_pos.y.floor() as i32, strafe_pos.z.floor() as i32)) {
+                if can_occupy_world(&world, strafe_pos.x, strafe_pos.y, strafe_pos.z) {
                     broadcast_move_and_rotation(&world, entity.as_ref(), strafe_pos, yaw, pitch);
                 }
                 if tick.saturating_sub(*last_attack_tick) >= ATTACK_COOLDOWN_TICKS {
                     *last_attack_tick = tick;
                     *strafe_dir = -*strafe_dir;
                     swing_hand(&world, base, false);
-                    let (dmg, _) = HOOK_STATE
+                    let (dmg, weapon_name) = HOOK_STATE
                         .lock()
                         .ok()
                         .and_then(|s| s.agents.get(tag).map(|a| a.inv.best_weapon_damage()))
                         .unwrap_or((2.0, "bare_hand".to_owned()));
-                    target.living_entity.damage_with_context(
+                    let hit = target.living_entity.damage_with_context(
                         target.as_ref(),
                         dmg,
                         DamageType::MOB_ATTACK,
@@ -752,6 +895,21 @@ fn step_agent_task(server: &Arc<Server>, tag: &str, tick: u64) {
                         Some(entity.as_ref()),
                         Some(entity.as_ref()),
                     );
+                    let tags = entity_tags(base);
+                    let name = HOOK_STATE
+                        .lock()
+                        .ok()
+                        .and_then(|s| s.agents.get(tag).map(|a| a.name.clone()))
+                        .unwrap_or_else(|| "Chisa".to_owned());
+                    emit_event(&build_on_hand_contact_event(
+                        tag,
+                        &tags,
+                        &name,
+                        "attack",
+                        target_name,
+                        &weapon_name,
+                        if hit { "hit" } else { "blocked" },
+                    ));
                 }
             }
         }
@@ -780,11 +938,15 @@ fn step_agent_task(server: &Arc<Server>, tag: &str, tick: u64) {
                     if !cur_block.default_state.is_air() {
                         let drop = canonical_drop_for_block(cur_block.name);
                         world.break_block(pos, None, BlockFlags::NOTIFY_ALL);
+                        let tags = entity_tags(base);
                         if let Ok(mut state) = HOOK_STATE.lock()
                             && let Some(a) = state.agents.get_mut(tag)
                         {
                             a.inv.add(drop, 1);
-                            say_after = Some((a.name.clone(), format!("Mined {block_name} (+1 {drop}).")));
+                            let name = a.name.clone();
+                            let hand = a.mainhand_name().to_owned();
+                            drop_lock_emit_contact(tag, &tags, &name, "mine_block", block_name, &hand, "ok");
+                            say_after = Some((name, format!("Mined {block_name} (+1 {drop}).")));
                         }
                     }
                     keep_task = false;
@@ -809,10 +971,15 @@ fn step_agent_task(server: &Arc<Server>, tag: &str, tick: u64) {
                 if let Some(block) = Block::from_registry_key(block_name) {
                     swing_hand(&world, base, false);
                     world.set_block_state(pos, block.default_state.id, BlockFlags::NOTIFY_ALL);
+                    let tags = entity_tags(base);
                     if let Ok(mut state) = HOOK_STATE.lock()
                         && let Some(a) = state.agents.get_mut(tag)
                     {
                         let _ = a.inv.remove(block_name, 1);
+                        let name = a.name.clone();
+                        let ev = build_on_hand_contact_event(tag, &tags, &name, "place_block", block_name, block_name, "ok");
+                        drop(state);
+                        emit_event(&ev);
                     }
                 }
                 keep_task = false;
@@ -1111,9 +1278,14 @@ fn handle_command(server: &Arc<Server>, cmd: &NpcCommand, peer: SocketAddr) -> N
                     from.x, from.y, from.z, x, y, z
                 );
                 if dist <= 1.5 {
-                    let next = compute_step_position(from, goal, Some(speed.max(dist)));
                     let (yaw, _) = compute_look_angles(from, Vector3::new(x, from.y + EYE_HEIGHT_APPROX, z));
-                    broadcast_move_and_rotation(&world, entity.as_ref(), next, yaw, 0.0);
+                    if !try_step_safely(&world, entity.as_ref(), from, goal, speed.max(dist), yaw, 0.0) {
+                        let mut path: VecDeque<GridPos> = compute_path(&world, from, goal).into();
+                        if !path.is_empty() {
+                            advance_along_path(&world, entity.as_ref(), from, goal, speed, &mut path);
+                            set_agent_task(&tag_key, &agent_name, Some(AgentTask::MoveTo { goal, speed, path }));
+                        }
+                    }
                 } else {
                     let mut path: VecDeque<GridPos> = compute_path(&world, from, goal).into();
                     advance_along_path(&world, entity.as_ref(), from, goal, speed, &mut path);
@@ -1171,15 +1343,30 @@ fn handle_command(server: &Arc<Server>, cmd: &NpcCommand, peer: SocketAddr) -> N
         "status" => {
             let pos = base.pos.load();
             let hp = entity.get_living_entity().map(|l| l.health.load()).unwrap_or(20.0);
-            let (task, inv_json) = HOOK_STATE
+            let (task, inv_json, hand_state) = HOOK_STATE
                 .lock()
                 .ok()
                 .and_then(|s| {
-                    s.agents
-                        .get(&tag_key)
-                        .map(|a| (a.task_label().to_owned(), a.inv.to_summary_json()))
+                    s.agents.get(&tag_key).map(|a| {
+                        (
+                            a.task_label().to_owned(),
+                            a.inv.to_summary_json(),
+                            a.hand_state_json(),
+                        )
+                    })
                 })
-                .unwrap_or_else(|| ("idle".to_owned(), json!({})));
+                .unwrap_or_else(|| {
+                    (
+                        "idle".to_owned(),
+                        json!({}),
+                        json!({
+                            "mainhand": {"item": "", "count": 0},
+                            "offhand": {"item": "", "count": 0},
+                            "pose": "standing",
+                            "active_gesture": "none",
+                        }),
+                    )
+                });
             let mut ack = NpcAck::ok(cmd_name, Some(uuid_str));
             ack.status = Some(json!({
                 "tag": tag_key,
@@ -1187,9 +1374,266 @@ fn handle_command(server: &Arc<Server>, cmd: &NpcCommand, peer: SocketAddr) -> N
                 "hp": hp,
                 "pos": {"x": pos.x, "y": pos.y, "z": pos.z},
                 "task": task,
+                "hand_state": hand_state,
             }));
             ack.inventory = Some(inv_json);
             ack
+        }
+        "gesture" => {
+            let raw = cmd.gesture.as_deref().unwrap_or("wave");
+            let Some(gesture) = normalize_gesture(raw) else {
+                return NpcAck::err(cmd_name, Some(uuid_str), format!("unknown gesture: {raw}"));
+            };
+            if let Some(mannequin) = entity.cast_any().downcast_ref::<MannequinEntity>() {
+                apply_gesture_property(mannequin, gesture);
+            }
+            let pose_name = match gesture {
+                "guard" => {
+                    base.set_pose(EntityPose::Crouching);
+                    "sneaking"
+                }
+                "none" | "stand" => {
+                    base.set_pose(EntityPose::Standing);
+                    "standing"
+                }
+                _ => "standing",
+            };
+            match gesture {
+                "wave" | "point" | "high_five" | "punch_r" => swing_hand(&world, base, false),
+                "punch_l" => swing_hand(&world, base, true),
+                "clap" | "surrender" | "cheer" => {
+                    swing_hand(&world, base, false);
+                    swing_hand(&world, base, true);
+                }
+                _ => {}
+            }
+            if let Ok(mut state) = HOOK_STATE.lock() {
+                let entry = state
+                    .agents
+                    .entry(tag_key.clone())
+                    .or_insert_with(|| AgentState::new(agent_name));
+                entry.active_gesture = gesture.to_owned();
+                if gesture == "guard" || gesture == "none" {
+                    entry.pose = pose_name.to_owned();
+                }
+            }
+            NpcAck::ok(cmd_name, Some(uuid_str))
+        }
+        "equip_hand" => {
+            let item_key = normalize_key(cmd.item.as_deref().unwrap_or(""));
+            let offhand = matches!(
+                cmd.hand.as_deref().map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+                Some("off" | "offhand" | "off_hand" | "left")
+            );
+            let slot = if offhand {
+                EquipmentSlot::OFF_HAND
+            } else {
+                EquipmentSlot::MAIN_HAND
+            };
+            let hand_item = if item_key.is_empty() || item_key == "empty" || item_key == "none" {
+                None
+            } else {
+                let Some(item_ref) = Item::from_registry_key(&item_key) else {
+                    return NpcAck::err(cmd_name, Some(uuid_str), format!("unknown item: {item_key}"));
+                };
+                let count = cmd.count.unwrap_or(1).clamp(1, 64);
+                if let Some(living) = entity.get_living_entity() {
+                    let stack = ItemStack::new(count as u8, item_ref);
+                    set_living_equipment_slot(living, slot.clone(), stack);
+                }
+                Some(HandItemState { item: item_key, count })
+            };
+            if hand_item.is_none()
+                && let Some(living) = entity.get_living_entity()
+            {
+                set_living_equipment_slot(living, slot, ItemStack::EMPTY.clone());
+            }
+            if let Ok(mut state) = HOOK_STATE.lock() {
+                let entry = state
+                    .agents
+                    .entry(tag_key.clone())
+                    .or_insert_with(|| AgentState::new(agent_name));
+                if offhand {
+                    entry.offhand = hand_item;
+                } else {
+                    entry.mainhand = hand_item.clone();
+                    entry.inv.equipped = hand_item.map(|h| h.item);
+                }
+            }
+            NpcAck::ok(cmd_name, Some(uuid_str))
+        }
+        "accept_item" => {
+            let item_key = normalize_key(cmd.item.as_deref().unwrap_or(""));
+            let count = cmd.count.unwrap_or(1).clamp(1, 64);
+            if item_key.is_empty() || Item::from_registry_key(&item_key).is_none() {
+                return NpcAck::err(cmd_name, Some(uuid_str), format!("unknown item: {item_key}"));
+            }
+            if let Some(item_ref) = Item::from_registry_key(&item_key)
+                && let Some(living) = entity.get_living_entity()
+            {
+                set_living_equipment_slot(living, EquipmentSlot::MAIN_HAND, ItemStack::new(count as u8, item_ref));
+            }
+            let tags = entity_tags(base);
+            if let Ok(mut state) = HOOK_STATE.lock() {
+                let entry = state
+                    .agents
+                    .entry(tag_key.clone())
+                    .or_insert_with(|| AgentState::new(agent_name.clone()));
+                entry.inv.add(&item_key, count);
+                entry.mainhand = Some(HandItemState { item: item_key.clone(), count });
+                entry.inv.equipped = Some(item_key.clone());
+            }
+            emit_event(&build_on_hand_contact_event(
+                &tag_key,
+                &tags,
+                &agent_name,
+                "accept_item",
+                cmd.player.as_deref().unwrap_or("player"),
+                &item_key,
+                "ok",
+            ));
+            NpcAck::ok(cmd_name, Some(uuid_str))
+        }
+        "drop_item" => {
+            let item_key = normalize_key(cmd.item.as_deref().unwrap_or(""));
+            let count = cmd.count.unwrap_or(1).clamp(1, 64);
+            if item_key.is_empty() {
+                return NpcAck::err(cmd_name, Some(uuid_str), "missing item");
+            }
+            let removed = HOOK_STATE
+                .lock()
+                .ok()
+                .map(|mut s| {
+                    let a = s
+                        .agents
+                        .entry(tag_key.clone())
+                        .or_insert_with(|| AgentState::new(agent_name.clone()));
+                    let ok = a.inv.remove(&item_key, count);
+                    if ok && a.mainhand.as_ref().is_some_and(|h| h.item == item_key) {
+                        a.mainhand = None;
+                        a.inv.equipped = None;
+                    }
+                    ok
+                })
+                .unwrap_or(false);
+            if !removed {
+                return NpcAck::err(cmd_name, Some(uuid_str), format!("insufficient {item_key}"));
+            }
+            if let Some(living) = entity.get_living_entity() {
+                set_living_equipment_slot(living, EquipmentSlot::MAIN_HAND, ItemStack::EMPTY.clone());
+            }
+            let tags = entity_tags(base);
+            emit_event(&build_on_hand_contact_event(
+                &tag_key,
+                &tags,
+                &agent_name,
+                "drop_item",
+                &item_key,
+                &item_key,
+                "ok",
+            ));
+            NpcAck::ok(cmd_name, Some(uuid_str))
+        }
+        "touch_block" => {
+            let (Some(x), Some(y), Some(z)) = (cmd.x, cmd.y, cmd.z) else {
+                return NpcAck::err(cmd_name, Some(uuid_str), "missing x,y,z");
+            };
+            if !x.is_finite() || !y.is_finite() || !z.is_finite() {
+                return NpcAck::err(cmd_name, Some(uuid_str), "non-finite x,y,z");
+            }
+            let bpos = BlockPos::new(x.floor() as i32, y.floor() as i32, z.floor() as i32);
+            let block = world.get_block(&bpos);
+            let target_vec = Vector3::new(f64::from(bpos.0.x) + 0.5, f64::from(bpos.0.y) + 0.5, f64::from(bpos.0.z) + 0.5);
+            let (yaw, pitch) = compute_look_angles(base.pos.load(), target_vec);
+            broadcast_rotation(&world, base, yaw, pitch);
+            swing_hand(&world, base, false);
+            let tags = entity_tags(base);
+            let hand_item = HOOK_STATE
+                .lock()
+                .ok()
+                .and_then(|s| s.agents.get(&tag_key).map(|a| a.mainhand_name().to_owned()))
+                .unwrap_or_else(|| "bare_hand".to_owned());
+            emit_event(&build_on_hand_contact_event(
+                &tag_key,
+                &tags,
+                &agent_name,
+                "touch_block",
+                block.name,
+                &hand_item,
+                "ok",
+            ));
+            NpcAck::ok(cmd_name, Some(uuid_str))
+        }
+        "jump" => {
+            if let Some(m) = entity.cast_any().downcast_ref::<MannequinEntity>() {
+                m.set_immovable(false);
+            }
+            base.set_has_no_gravity(false);
+            let from = base.pos.load();
+            let jump_pos = Vector3::new(from.x, from.y + 0.85, from.z);
+            let yaw = base.yaw.load();
+            let pitch = base.pitch.load();
+            broadcast_move_and_rotation(&world, entity.as_ref(), jump_pos, yaw, pitch);
+            if let Ok(mut state) = HOOK_STATE.lock() {
+                let entry = state
+                    .agents
+                    .entry(tag_key.clone())
+                    .or_insert_with(|| AgentState::new(agent_name));
+                entry.pose = "jumping".to_owned();
+            }
+            NpcAck::ok(cmd_name, Some(uuid_str))
+        }
+        "sneak" => {
+            base.set_pose(EntityPose::Crouching);
+            if let Ok(mut state) = HOOK_STATE.lock() {
+                let entry = state
+                    .agents
+                    .entry(tag_key.clone())
+                    .or_insert_with(|| AgentState::new(agent_name));
+                entry.pose = "sneaking".to_owned();
+            }
+            NpcAck::ok(cmd_name, Some(uuid_str))
+        }
+        "stand" => {
+            base.set_pose(EntityPose::Standing);
+            if let Ok(mut state) = HOOK_STATE.lock() {
+                let entry = state
+                    .agents
+                    .entry(tag_key.clone())
+                    .or_insert_with(|| AgentState::new(agent_name));
+                entry.pose = "standing".to_owned();
+            }
+            NpcAck::ok(cmd_name, Some(uuid_str))
+        }
+        "retreat" => {
+            if let Some(m) = entity.cast_any().downcast_ref::<MannequinEntity>() {
+                m.set_immovable(false);
+            }
+            base.set_has_no_gravity(false);
+            let from = base.pos.load();
+            let threat = cmd
+                .player
+                .as_deref()
+                .and_then(|n| server.get_player_by_name(n.trim()))
+                .map(|p| p.living_entity.entity.pos.load())
+                .or_else(|| {
+                    HOOK_STATE
+                        .lock()
+                        .ok()
+                        .and_then(|s| s.agents.get(&tag_key).and_then(|a| a.last_attacker_pos))
+                })
+                .unwrap_or(Vector3::new(from.x + 1.0, from.y, from.z));
+            let dx = from.x - threat.x;
+            let dz = from.z - threat.z;
+            let len = dx.hypot(dz).max(0.01);
+            let goal = Vector3::new(from.x + dx / len * 3.0, from.y, from.z + dz / len * 3.0);
+            let mut path: VecDeque<GridPos> = compute_path(&world, from, goal).into();
+            advance_along_path(&world, entity.as_ref(), from, goal, 0.35, &mut path);
+            set_agent_task(&tag_key, &agent_name, Some(AgentTask::MoveTo { goal, speed: 0.35, path }));
+            if let Some(m) = entity.cast_any().downcast_ref::<MannequinEntity>() {
+                apply_gesture_property(m, "surrender");
+            }
+            NpcAck::ok(cmd_name, Some(uuid_str))
         }
         "inventory_summary" => {
             let inv_json = HOOK_STATE
@@ -1206,31 +1650,55 @@ fn handle_command(server: &Arc<Server>, cmd: &NpcCommand, peer: SocketAddr) -> N
             let Some(living) = entity.get_living_entity() else {
                 return NpcAck::err(cmd_name, Some(uuid_str), "not a living entity");
             };
-            let Ok(mut state) = HOOK_STATE.lock() else {
-                return NpcAck::err(cmd_name, Some(uuid_str), "state locked");
-            };
-            let entry = state
-                .agents
-                .entry(tag_key.clone())
-                .or_insert_with(|| AgentState::new(agent_name));
-            if item.ends_with("_pickaxe")
-                || item.ends_with("_sword")
-                || item.ends_with("_axe")
-                || item.ends_with("_shovel")
-            {
-                if entry.inv.count(&item) > 0 {
-                    entry.inv.equipped = Some(item);
-                    NpcAck::ok(cmd_name, Some(uuid_str))
+            let tags = entity_tags(base);
+            let ok_result = {
+                let Ok(mut state) = HOOK_STATE.lock() else {
+                    return NpcAck::err(cmd_name, Some(uuid_str), "state locked");
+                };
+                let entry = state
+                    .agents
+                    .entry(tag_key.clone())
+                    .or_insert_with(|| AgentState::new(agent_name.clone()));
+                if item.ends_with("_pickaxe")
+                    || item.ends_with("_sword")
+                    || item.ends_with("_axe")
+                    || item.ends_with("_shovel")
+                {
+                    if entry.inv.count(&item) > 0 {
+                        entry.inv.equipped = Some(item.clone());
+                        entry.mainhand = Some(HandItemState { item: item.clone(), count: 1 });
+                        Ok(true)
+                    } else {
+                        Err(format!("not in inventory: {item}"))
+                    }
+                } else if entry.inv.remove(&item, 1) {
+                    let heal = if item == "golden_apple" { 8.0 } else { 4.0 };
+                    living.heal(heal);
+                    entry.last_eat = Some(Instant::now());
+                    Ok(false)
                 } else {
-                    NpcAck::err(cmd_name, Some(uuid_str), format!("not in inventory: {item}"))
+                    Err(format!("no {item} in inventory"))
                 }
-            } else if entry.inv.remove(&item, 1) {
-                let heal = if item == "golden_apple" { 8.0 } else { 4.0 };
-                living.heal(heal);
-                entry.last_eat = Some(Instant::now());
-                NpcAck::ok(cmd_name, Some(uuid_str))
-            } else {
-                NpcAck::err(cmd_name, Some(uuid_str), format!("no {item} in inventory"))
+            };
+            match ok_result {
+                Ok(equip) => {
+                    if equip
+                        && let Some(item_ref) = Item::from_registry_key(&item)
+                    {
+                        set_living_equipment_slot(living, EquipmentSlot::MAIN_HAND, ItemStack::new(1, item_ref));
+                    }
+                    emit_event(&build_on_hand_contact_event(
+                        &tag_key,
+                        &tags,
+                        &agent_name,
+                        "eat_or_use",
+                        &item,
+                        &item,
+                        "ok",
+                    ));
+                    NpcAck::ok(cmd_name, Some(uuid_str))
+                }
+                Err(msg) => NpcAck::err(cmd_name, Some(uuid_str), msg),
             }
         }
         "mine_block" => {
@@ -1389,25 +1857,28 @@ fn handle_command(server: &Arc<Server>, cmd: &NpcCommand, peer: SocketAddr) -> N
                 && y.is_finite()
                 && z.is_finite()
             {
-                let yaw = cmd.yaw.filter(|v| v.is_finite());
-                let pitch = cmd.pitch.filter(|v| v.is_finite()).map(|v| v.clamp(-90.0, 90.0));
-                entity.teleport(Vector3::new(x, y, z), yaw, pitch, world.clone());
-                if yaw.is_some() || pitch.is_some() {
-                    let yv = yaw.unwrap_or_else(|| base.yaw.load());
-                    let pv = pitch.unwrap_or_else(|| base.pitch.load());
-                    broadcast_rotation(&world, base, yv, pv);
-                }
+                let yv = cmd.yaw.filter(|v| v.is_finite()).unwrap_or_else(|| base.yaw.load());
+                let pv = cmd
+                    .pitch
+                    .filter(|v| v.is_finite())
+                    .map(|v| v.clamp(-90.0, 90.0))
+                    .unwrap_or_else(|| base.pitch.load());
+                broadcast_move_and_rotation(&world, entity.as_ref(), Vector3::new(x, y, z), yv, pv);
+                maybe_emit_on_pos(base, true);
                 NpcAck::ok(cmd_name, Some(uuid_str))
             } else {
                 NpcAck::err(cmd_name, Some(uuid_str), "missing finite x,y,z")
             }
         }
         "swing_hand" => {
-            let offhand = matches!(
-                cmd.hand.as_deref().map(|s| s.trim().to_ascii_lowercase()).as_deref(),
-                Some("off" | "offhand" | "off_hand" | "left")
-            );
-            swing_hand(&world, base, offhand);
+            match cmd.hand.as_deref().map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+                Some("both") => {
+                    swing_hand(&world, base, false);
+                    swing_hand(&world, base, true);
+                }
+                Some("off" | "offhand" | "off_hand" | "left") => swing_hand(&world, base, true),
+                _ => swing_hand(&world, base, false),
+            }
             NpcAck::ok(cmd_name, Some(uuid_str))
         }
         "set_pose" => {
@@ -1456,8 +1927,12 @@ pub(crate) fn build_on_hurt_event(
     damage: f32,
     remaining_hp: f32,
     direction: &str,
+    mainhand: &str,
+    offhand: &str,
+    can_fight_back: bool,
 ) -> Value {
     json!({
+        "event": "ON_HURT",
         "type": "ON_HURT",
         "tag": tag,
         "tags": tags,
@@ -1467,6 +1942,75 @@ pub(crate) fn build_on_hurt_event(
         "damage": f64::from(damage),
         "remaining_hp": f64::from(remaining_hp),
         "direction": direction,
+        "mainhand": mainhand,
+        "offhand": offhand,
+        "can_fight_back": can_fight_back,
+    })
+}
+
+pub(crate) fn build_on_pos_event(
+    tag: &str,
+    tags: &[String],
+    name: &str,
+    pos: Vector3<f64>,
+    yaw: f32,
+    dim: u8,
+) -> Value {
+    json!({
+        "event": "ON_POS",
+        "type": "ON_POS",
+        "tag": tag,
+        "tags": tags,
+        "name": name,
+        "x": pos.x,
+        "y": pos.y,
+        "z": pos.z,
+        "yaw": f64::from(yaw),
+        "dim": dim,
+    })
+}
+
+pub(crate) fn build_on_player_interact_event(
+    tag: &str,
+    tags: &[String],
+    name: &str,
+    player: &str,
+    hand_item: &str,
+    item_count: u32,
+    distance: f64,
+) -> Value {
+    json!({
+        "event": "ON_PLAYER_INTERACT",
+        "type": "ON_PLAYER_INTERACT",
+        "tag": tag,
+        "tags": tags,
+        "name": name,
+        "player": player,
+        "hand_item": hand_item,
+        "item_count": item_count,
+        "distance": distance,
+    })
+}
+
+pub(crate) fn build_on_hand_contact_event(
+    tag: &str,
+    tags: &[String],
+    name: &str,
+    kind: &str,
+    target_or_block: &str,
+    hand_item: &str,
+    result: &str,
+) -> Value {
+    json!({
+        "event": "ON_HAND_CONTACT",
+        "type": "ON_HAND_CONTACT",
+        "tag": tag,
+        "tags": tags,
+        "name": name,
+        "kind": kind,
+        "target_or_block": target_or_block,
+        "hand_item": hand_item,
+        "result": result,
     })
 }
 
@@ -1483,6 +2027,7 @@ pub(crate) fn build_on_chat_event(
         tags.push(format!("glb_{model_id}"));
     }
     json!({
+        "event": "ON_CHAT",
         "type": "ON_CHAT",
         "tag": tag,
         "tags": tags,
@@ -1497,11 +2042,140 @@ pub(crate) fn build_on_chat_event(
 
 pub(crate) fn build_on_death_event(tag: &str, tags: &[String], name: &str) -> Value {
     json!({
+        "event": "ON_DEATH",
         "type": "ON_DEATH",
         "tag": tag,
         "tags": tags,
         "name": name,
     })
+}
+
+fn entity_tags(base: &crate::entity::Entity) -> Vec<String> {
+    base.scoreboard_tags
+        .lock()
+        .map(|s| s.iter().cloned().collect())
+        .unwrap_or_default()
+}
+
+fn drop_lock_emit_contact(
+    tag: &str,
+    tags: &[String],
+    name: &str,
+    kind: &str,
+    target_or_block: &str,
+    hand_item: &str,
+    result: &str,
+) {
+    emit_event(&build_on_hand_contact_event(
+        tag,
+        tags,
+        name,
+        kind,
+        target_or_block,
+        hand_item,
+        result,
+    ));
+}
+
+fn normalize_gesture(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "wave" => Some("wave"),
+        "point" => Some("point"),
+        "guard" | "block" | "defend" => Some("guard"),
+        "surrender" | "hands_up" => Some("surrender"),
+        "clap" => Some("clap"),
+        "high_five" | "highfive" => Some("high_five"),
+        "nod" | "yes" => Some("nod"),
+        "shake_head" | "shake" | "no" => Some("shake_head"),
+        "punch_l" | "left_punch" => Some("punch_l"),
+        "punch_r" | "right_punch" | "punch" => Some("punch_r"),
+        "bow" => Some("bow"),
+        "cheer" | "celebrate" => Some("cheer"),
+        "think" | "ponder" => Some("think"),
+        "none" | "idle" | "reset" => Some("none"),
+        _ => None,
+    }
+}
+
+fn apply_gesture_property(mannequin: &MannequinEntity, gesture: &str) {
+    let seq = GESTURE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut profile = mannequin.get_profile();
+    profile.properties.retain(|p| p.name != GESTURE_PROPERTY_NAME);
+    profile.properties.push(ProfileProperty {
+        name: GESTURE_PROPERTY_NAME.to_owned(),
+        value: format!("{gesture}:{seq}"),
+        signature: None,
+    });
+    mannequin.set_profile(profile);
+}
+
+fn set_living_equipment_slot(
+    living: &crate::entity::living::LivingEntity,
+    slot: EquipmentSlot,
+    stack: ItemStack,
+) {
+    {
+        let mut eq = living
+            .entity_equipment
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        eq.equipment.insert(slot.clone(), stack.clone());
+    }
+    living.send_equipment_changes(&[(slot, stack)]);
+}
+
+fn maybe_emit_on_pos(base: &crate::entity::Entity, force: bool) {
+    if !HAS_SUBSCRIBER.load(Ordering::Relaxed) {
+        return;
+    }
+    let tags = entity_tags(base);
+    let pos = base.pos.load();
+    let yaw = base.yaw.load();
+    let dim_name = base.world.load().dimension.minecraft_name;
+    let dim = match dim_name {
+        "minecraft:the_nether" => 1u8,
+        "minecraft:the_end" => 2u8,
+        _ => 0u8,
+    };
+    let tag = tags
+        .iter()
+        .find(|t| !t.starts_with("glb_"))
+        .or_else(|| tags.first())
+        .cloned()
+        .unwrap_or_else(|| DEFAULT_GUIDE_TAG.to_owned());
+    let name = (**base.custom_name.load())
+        .as_ref()
+        .map(|c| strip_mc_codes(&c.clone().get_text()))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "Chisa".to_owned());
+
+    let should_emit = {
+        let Ok(mut state) = HOOK_STATE.lock() else {
+            return;
+        };
+        let entry = state
+            .agents
+            .entry(tag.clone())
+            .or_insert_with(|| AgentState::new(name.clone()));
+        let time_ok = force
+            || entry
+                .last_pos_emit
+                .is_none_or(|t| t.elapsed() >= ON_POS_MIN_INTERVAL);
+        let moved_ok = force
+            || entry
+                .last_emitted_pos
+                .is_none_or(|prev| dist_sq(prev, pos) >= ON_POS_MIN_DIST_SQ);
+        if time_ok && moved_ok {
+            entry.last_emitted_pos = Some(pos);
+            entry.last_pos_emit = Some(Instant::now());
+            true
+        } else {
+            false
+        }
+    };
+    if should_emit {
+        emit_event(&build_on_pos_event(&tag, &tags, &name, pos, yaw, dim));
+    }
 }
 
 fn emit_event(payload: &Value) {
@@ -1624,6 +2298,14 @@ fn respawn_agent_entity(
         .models
         .replace_npc_uuid(&old_uuids, &new_uuid.to_string(), &model_id);
     POCKET.models.publish_npc_tags_now(server);
+    emit_event(&build_on_pos_event(
+        tag,
+        &[tag.to_owned(), format!("glb_{model_id}")],
+        name,
+        pos,
+        0.0,
+        dim,
+    ));
     info!(
         "[NPC_HOOK] respawned {name} (glb_{model_id}) uuid={new_uuid} at ({:.1}, {:.1}, {:.1}) movable={movable} invulnerable={invulnerable}",
         pos.x, pos.y, pos.z
@@ -1711,6 +2393,7 @@ fn broadcast_move_and_rotation(
         rotation_y_head: pack_degrees(yaw),
     };
     world.send_to_tracking_players_bedrock(base, &be_move);
+    maybe_emit_on_pos(base, false);
 }
 
 fn broadcast_agent_chat(server: &Arc<Server>, speaker: &str, message: &str) {
@@ -1734,6 +2417,138 @@ fn swing_hand(world: &World, base: &crate::entity::Entity, offhand: bool) {
     world.send_to_tracking_players(base, &CEntityAnimation::new(VarInt(base.entity_id), anim));
 }
 
+const NPC_HALF_WIDTH: f64 = 0.28;
+
+/// Checks all 4 horizontal AABB corners (`±0.28`) at both feet (`y`) and head (`y + 1`) are clear.
+fn can_occupy_with<F>(x: f64, y: f64, z: f64, mut is_blocked: F) -> bool
+where
+    F: FnMut(i32, i32, i32) -> bool,
+{
+    let fy = y.floor() as i32;
+    let hy = (y + 1.0).floor() as i32;
+    for dx in [-NPC_HALF_WIDTH, NPC_HALF_WIDTH] {
+        for dz in [-NPC_HALF_WIDTH, NPC_HALF_WIDTH] {
+            let bx = (x + dx).floor() as i32;
+            let bz = (z + dz).floor() as i32;
+            if is_blocked(bx, fy, bz) || is_blocked(bx, hy, bz) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn has_floor_support_with<G>(x: f64, y: f64, z: f64, mut is_floor_ok: G) -> bool
+where
+    G: FnMut(i32, i32, i32) -> bool,
+{
+    let floor_y = y.floor() as i32 - 1;
+    for dx in [-NPC_HALF_WIDTH, NPC_HALF_WIDTH] {
+        for dz in [-NPC_HALF_WIDTH, NPC_HALF_WIDTH] {
+            if is_floor_ok((x + dx).floor() as i32, floor_y, (z + dz).floor() as i32) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Resolves a collision-safe horizontal step with 1-block step-up (raises `y` onto top of the step
+/// BEFORE entering horizontally) and safe ground Y-snap up to 3 blocks down.
+/// Tries direct `(nx, nz)`, then X-slide `(nx, from.z)`, then Z-slide `(from.x, nz)`.
+fn resolve_safe_step_with<F, G>(
+    from: Vector3<f64>,
+    target: Vector3<f64>,
+    speed: f64,
+    mut is_blocked: F,
+    mut is_floor_ok: G,
+) -> Option<Vector3<f64>>
+where
+    F: FnMut(i32, i32, i32) -> bool,
+    G: FnMut(i32, i32, i32) -> bool,
+{
+    let dx = target.x - from.x;
+    let dz = target.z - from.z;
+    let horiz = dx.hypot(dz);
+    if horiz < 1e-4 {
+        return None;
+    }
+    let step = horiz.min(speed.clamp(0.05, 1.5));
+    let nx = from.x + dx * (step / horiz);
+    let nz = from.z + dz * (step / horiz);
+    let base_y = from.y.floor() as i32;
+
+    for (cx, cz) in [(nx, nz), (nx, from.z), (from.x, nz)] {
+        if (cx - from.x).abs() < 1e-5 && (cz - from.z).abs() < 1e-5 {
+            continue;
+        }
+        // Try level ground, 1-block step-up (raise Y first), then safe drops down to 3 blocks.
+        for dy in [0, 1, -1, -2, -3] {
+            let cy = f64::from(base_y + dy);
+            if dy == 1 {
+                // Ensure headroom directly above current feet before lifting onto a 1-block step.
+                if !can_occupy_with(from.x, cy, from.z, &mut is_blocked) {
+                    continue;
+                }
+            }
+            if can_occupy_with(cx, cy, cz, &mut is_blocked)
+                && has_floor_support_with(cx, cy, cz, &mut is_floor_ok)
+            {
+                return Some(Vector3::new(cx, cy, cz));
+            }
+        }
+    }
+    None
+}
+
+fn is_world_cell_blocked(world: &World, x: i32, y: i32, z: i32) -> bool {
+    let st = world.get_block_state(&BlockPos::new(x, y, z));
+    st.is_solid() || st.is_liquid()
+}
+
+fn is_world_floor_safe(world: &World, x: i32, y: i32, z: i32) -> bool {
+    let st = world.get_block_state(&BlockPos::new(x, y, z));
+    if !st.is_solid() || st.is_liquid() {
+        return false;
+    }
+    let block = world.get_block(&BlockPos::new(x, y, z));
+    !matches!(block.name, "lava" | "magma_block" | "cactus" | "fire" | "soul_fire")
+}
+
+/// Checks all 4 AABB corners (`±0.28`) at feet/head are clear with solid safe floor support.
+fn can_occupy_world(world: &World, x: f64, y: f64, z: f64) -> bool {
+    can_occupy_with(x, y, z, |bx, by, bz| is_world_cell_blocked(world, bx, by, bz))
+        && has_floor_support_with(x, y, z, |bx, by, bz| is_world_floor_safe(world, bx, by, bz))
+}
+
+fn try_step_safely(
+    world: &Arc<World>,
+    entity: &dyn EntityBase,
+    from: Vector3<f64>,
+    goal: Vector3<f64>,
+    speed: f64,
+    yaw: f32,
+    pitch: f32,
+) -> bool {
+    if let Some(safe) = resolve_safe_step_with(
+        from,
+        goal,
+        speed,
+        |bx, by, bz| is_world_cell_blocked(world, bx, by, bz),
+        |bx, by, bz| is_world_floor_safe(world, bx, by, bz),
+    ) {
+        // When stepping up 1 block, emit vertical lift BEFORE horizontal entry so feet never clip.
+        if safe.y > from.y + 0.5 {
+            broadcast_move_and_rotation(world, entity, Vector3::new(from.x, safe.y, from.z), yaw, pitch);
+        }
+        broadcast_move_and_rotation(world, entity, safe, yaw, pitch);
+        true
+    } else {
+        broadcast_rotation(world, entity.get_entity(), yaw, pitch);
+        false
+    }
+}
+
 fn advance_along_path(
     world: &Arc<World>,
     entity: &dyn EntityBase,
@@ -1748,16 +2563,18 @@ fn advance_along_path(
             path.pop_front();
             path.front()
                 .map(|n| Vector3::new(f64::from(n.x) + 0.5, f64::from(n.y), f64::from(n.z) + 0.5))
-                .unwrap_or(fallback_goal)
         } else {
-            np
+            Some(np)
         }
     } else {
-        fallback_goal
+        None
     };
-    let next = compute_step_position(from, target, Some(speed));
-    let (yaw, _) = compute_look_angles(from, Vector3::new(target.x, from.y + EYE_HEIGHT_APPROX, target.z));
-    broadcast_move_and_rotation(world, entity, next, yaw, 0.0);
+    // Never blindly walk straight through walls when A* path is empty; only slide safely if clear.
+    let goal = target.unwrap_or(fallback_goal);
+    let (yaw, _) = compute_look_angles(from, Vector3::new(goal.x, from.y + EYE_HEIGHT_APPROX, goal.z));
+    if !try_step_safely(world, entity, from, goal, speed, yaw, 0.0) {
+        path.clear();
+    }
 }
 
 fn compute_path(world: &World, from: Vector3<f64>, to: Vector3<f64>) -> Vec<GridPos> {
@@ -2059,13 +2876,62 @@ mod tests {
             7.0,
             13.0,
             "north",
+            "iron_sword",
+            "empty",
+            true,
         );
         assert_eq!(hurt["type"], "ON_HURT");
+        assert_eq!(hurt["event"], "ON_HURT");
         assert_eq!(hurt["attacker"], "Ali");
         assert_eq!(hurt["weapon"], "diamond_sword");
         assert_eq!(hurt["damage"], 7.0);
         assert_eq!(hurt["remaining_hp"], 13.0);
         assert_eq!(hurt["direction"], "north");
+        assert_eq!(hurt["mainhand"], "iron_sword");
+        assert_eq!(hurt["can_fight_back"], true);
+
+        let pos = build_on_pos_event(
+            "freedom_guide_npc",
+            &["freedom_guide_npc".into()],
+            "Chisa",
+            Vector3::new(3.5, 65.0, 43.5),
+            90.0,
+            0,
+        );
+        assert_eq!(pos["event"], "ON_POS");
+        assert_eq!(pos["x"], 3.5);
+        assert_eq!(pos["dim"], 0);
+
+        let interact = build_on_player_interact_event(
+            "freedom_guide_npc",
+            &["freedom_guide_npc".into()],
+            "Chisa",
+            "Ali",
+            "bread",
+            3,
+            1.8,
+        );
+        assert_eq!(interact["event"], "ON_PLAYER_INTERACT");
+        assert_eq!(interact["hand_item"], "bread");
+        assert_eq!(interact["item_count"], 3);
+
+        let contact = build_on_hand_contact_event(
+            "freedom_guide_npc",
+            &["freedom_guide_npc".into()],
+            "Chisa",
+            "touch_block",
+            "oak_log",
+            "wooden_axe",
+            "ok",
+        );
+        assert_eq!(contact["event"], "ON_HAND_CONTACT");
+        assert_eq!(contact["kind"], "touch_block");
+        assert_eq!(normalize_gesture("wave"), Some("wave"));
+        assert_eq!(normalize_gesture("hands_up"), Some("surrender"));
+        assert_eq!(normalize_gesture("bow"), Some("bow"));
+        assert_eq!(normalize_gesture("cheer"), Some("cheer"));
+        assert_eq!(normalize_gesture("think"), Some("think"));
+        assert_eq!(normalize_gesture("bogus"), None);
 
         let chat = build_on_chat_event(
             "freedom_guide_npc",
@@ -2110,5 +2976,50 @@ mod tests {
         assert_eq!(decoded["type"], "ON_CHAT");
         assert_eq!(decoded["tag"], "freedom_guide_npc");
         assert_eq!(decoded["player"], "TestUser");
+    }
+
+    #[test]
+    fn anti_clip_rejects_solid_wall_and_slides_or_stops() {
+        let from = Vector3::new(0.5, 65.0, 0.5);
+        let into_wall = Vector3::new(1.5, 65.0, 0.5);
+        // Solid wall at x == 1 spanning all z and y=65..67.
+        let blocked = resolve_safe_step_with(
+            from,
+            into_wall,
+            0.5,
+            |bx, by, _| bx == 1 && (65..=67).contains(&by),
+            |_, by, _| by == 64,
+        );
+        assert!(blocked.is_none(), "must refuse to clip into full solid wall");
+
+        // Diagonal move into wall at x==1 should slide cleanly along Z.
+        let diag = Vector3::new(1.5, 65.0, 1.5);
+        let slid = resolve_safe_step_with(
+            from,
+            diag,
+            0.5,
+            |bx, by, _| bx == 1 && (65..=67).contains(&by),
+            |_, by, _| by == 64,
+        )
+        .expect("should slide along open Z axis");
+        assert!((slid.x - 0.5).abs() < 1e-6);
+        assert!(slid.z > 0.5);
+    }
+
+    #[test]
+    fn anti_clip_steps_up_one_block_before_horizontal_move() {
+        let from = Vector3::new(0.5, 65.0, 0.5);
+        let target = Vector3::new(1.5, 65.0, 0.5);
+        // Step block at (1, 65, 0); floor at y=64 for x<=0, y=65 for x>=1.
+        let stepped = resolve_safe_step_with(
+            from,
+            target,
+            0.5,
+            |bx, by, _| bx == 1 && by == 65,
+            |bx, by, _| (bx <= 0 && by == 64) || (bx >= 1 && by == 65),
+        )
+        .expect("should step up cleanly onto 1-block ledge");
+        assert!((stepped.y - 66.0).abs() < 1e-6);
+        assert!(stepped.x > 0.5);
     }
 }
