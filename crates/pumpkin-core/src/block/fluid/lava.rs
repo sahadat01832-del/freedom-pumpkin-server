@@ -341,7 +341,7 @@ mod tests {
     #[tokio::test]
     async fn cow_in_lava_gets_fire_and_lava_damage()
     -> Result<(), Box<dyn std::error::Error>> {
-        use crate::entity::mob::cow::CowEntity;
+        use crate::entity::{EntityBase, mob::Mob, passive::cow::CowEntity};
         let folder = tempfile::tempdir()?;
         let server = test_support::server(&folder).await?;
         let world = server.get_world_from_dimension(&Dimension::OVERWORLD);
@@ -355,11 +355,11 @@ mod tests {
             Block::LAVA.default_state.id,
             BlockFlags::NOTIFY_ALL,
         );
-        let cow = Arc::new(CowEntity::new(crate::entity::Entity::new(
+        let cow = CowEntity::new(crate::entity::Entity::new(
             world.clone(),
             Vector3::new(0.5, 64.0, 0.5),
             &EntityType::COW,
-        )));
+        ));
         let health_before = cow.get_mob_entity().living_entity.health.load();
         cow.get_entity().tick(cow.as_ref(), &server);
         assert!(cow.get_entity().touching_lava.load(Ordering::SeqCst));

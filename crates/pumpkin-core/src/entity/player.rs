@@ -11243,6 +11243,7 @@ mod tests {
     };
     use crate::{
         data::VanillaData,
+        entity::EntityBase,
         net::{
             ClientPlatform, GameProfile, PacketRateLimiter, PlayerConfig,
             java::{JavaClient, pending::PendingConnection},
@@ -11262,7 +11263,9 @@ mod tests {
 
     use arc_swap::ArcSwap;
     use pumpkin_config::{AdvancedConfiguration, BasicConfiguration, TelemetryConfig};
-    use pumpkin_data::{Block, packet::CURRENT_MC_VERSION, screen::WindowType};
+    use pumpkin_data::{
+        Block, item_stack::ItemStack, packet::CURRENT_MC_VERSION, screen::WindowType,
+    };
     use pumpkin_nbt::{compound::NbtCompound, tag::NbtTag};
     use pumpkin_protocol::{
         ConnectionState,
