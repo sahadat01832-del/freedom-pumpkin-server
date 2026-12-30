@@ -45,6 +45,7 @@ use tracing::{info, warn};
 use uuid::Uuid;
 
 use crate::entity::decoration::mannequin::MannequinEntity;
+use crate::entity::item::ItemEntity;
 use crate::entity::player::Player;
 use crate::entity::EntityBase;
 use crate::entity::r#type::from_type;
@@ -52,8 +53,9 @@ use crate::pocket::POCKET;
 use crate::pocket::model3d::is_valid_model_id;
 use crate::pocket::npc_agent::{
     AgentInventory, BlueprintStep, DEFAULT_AI_AGENTS_PATH, DEFAULT_GUIDE_TAG, GridPos,
-    MAX_ASTAR_NODES, PrereqStep, canonical_drop_for_block, craft_from_inventory, find_local_path,
-    generate_blueprint_steps, load_agents_config, normalize_key, resolve_mining_prerequisites,
+    MAX_ASTAR_NODES, PrereqStep, ToolKind, ToolTier, canonical_drop_for_block, craft_from_inventory,
+    find_local_path, generate_blueprint_steps, item_tool_tier, load_agents_config, normalize_key,
+    resolve_mining_prerequisites,
 };
 use crate::server::Server;
 use crate::world::World;
@@ -71,6 +73,11 @@ const MINE_COOLDOWN_TICKS: u64 = 10;
 const PLACE_COOLDOWN_TICKS: u64 = 4;
 const FOLLOW_REPATH_TICKS: u64 = 12;
 const AUTO_RESPAWN_DELAY: Duration = Duration::from_secs(2);
+/// Fix B: duplicate respawn commands for the same tag within this window are ignored.
+const RESPAWN_DEBOUNCE: Duration = Duration::from_secs(2);
+/// Objective 4: ground-item pickup scan radius (blocks) around the agent.
+const GROUND_PICKUP_RANGE_SQ: f64 = 2.5 * 2.5;
+const PICKUP_SCAN_INTERVAL_TICKS: u64 = 10;
 const INVULN_HURT_EVENT_COOLDOWN: Duration = Duration::from_secs(2);
 const ON_POS_MIN_INTERVAL: Duration = Duration::from_millis(250); // Max ~4 Hz
 const ON_POS_MIN_DIST_SQ: f64 = 0.5 * 0.5;
@@ -303,6 +310,139 @@ struct HookRuntime {
     last_no_sub_warn: Option<Instant>,
     agents: HashMap<String, AgentState>,
     pending_respawns: Vec<PendingRespawn>,
+    last_respawn_at: HashMap<String, Instant>,
+}
+
+/// Fix B helpers (unit-tested): a completed respawn cancels the delayed
+/// fallback for the same tag, and repeat claims inside the debounce window
+/// are rejected so Chisa can never double-spawn back-to-back.
+fn cancel_pending_respawn(state: &mut HookRuntime, tag: &str) {
+    state.pending_respawns.retain(|r| r.tag != tag);
+}
+
+fn try_claim_respawn(state: &mut HookRuntime, tag: &str, now: Instant) -> bool {
+    cancel_pending_respawn(state, tag);
+    if let Some(last) = state.last_respawn_at.get(tag)
+        && now.duration_since(*last) < RESPAWN_DEBOUNCE
+    {
+        return false;
+    }
+    state.last_respawn_at.insert(tag.to_owned(), now);
+    true
+}
+
+fn agent_entity_alive(server: &Arc<Server>, tag: &str) -> bool {
+    let Some((_, entity)) = find_entity_by_tag(server, tag) else {
+        return false;
+    };
+    match entity.get_living_entity() {
+        Some(living) => living.health.load() > 0.0,
+        None => true,
+    }
+}
+
+/// Items Chisa holds in her off hand (main hand stays free for tools/food).
+fn is_offhand_item(item_key: &str) -> bool {
+    matches!(
+        item_key,
+        "shield" | "totem_of_undying" | "torch" | "soul_torch"
+    )
+}
+
+/// Tools/weapons are unique: giving one consumes exactly 1 from the player.
+fn is_tool_like(item_key: &str) -> bool {
+    item_key.ends_with("_sword")
+        || item_key.ends_with("_pickaxe")
+        || item_key.ends_with("_axe")
+        || item_key.ends_with("_shovel")
+        || item_key.ends_with("_hoe")
+        || item_key == "shield"
+        || item_key == "totem_of_undying"
+        || item_key == "bow"
+        || item_key == "crossbow"
+        || item_key == "trident"
+        || item_key == "fishing_rod"
+}
+
+fn gift_take_count(item_key: &str, requested: u32, held: u32) -> u32 {
+    if held == 0 {
+        return 0;
+    }
+    if is_tool_like(item_key) {
+        1
+    } else {
+        requested.min(held)
+    }
+}
+
+fn weapon_damage_for(item_key: &str) -> f32 {
+    match item_key {
+        "netherite_sword" => 8.0,
+        "diamond_sword" => 7.0,
+        "iron_sword" => 6.0,
+        "stone_sword" => 5.0,
+        "wooden_sword" => 4.0,
+        "netherite_axe" => 10.0,
+        "diamond_axe" => 9.0,
+        "iron_axe" => 9.0,
+        "stone_axe" => 9.0,
+        "wooden_axe" => 7.0,
+        _ => 0.0,
+    }
+}
+
+/// Actual equipped main-hand weapon drives damage; otherwise best in bag.
+fn equipped_weapon_damage(agent: &AgentState) -> (f32, String) {
+    if let Some(hand) = &agent.mainhand {
+        let dmg = weapon_damage_for(&hand.item);
+        if dmg > 0.0 {
+            return (dmg, hand.item.clone());
+        }
+    }
+    agent.inv.best_weapon_damage()
+}
+
+fn tool_kind_for_block(block_name: &str) -> ToolKind {
+    if block_name.contains("log")
+        || block_name.contains("planks")
+        || block_name.contains("wood")
+        || block_name.contains("leaves")
+    {
+        ToolKind::Axe
+    } else if block_name.contains("dirt")
+        || block_name.contains("sand")
+        || block_name.contains("gravel")
+        || block_name.contains("clay")
+        || block_name.contains("snow")
+    {
+        ToolKind::Shovel
+    } else {
+        ToolKind::Pickaxe
+    }
+}
+
+fn mine_ticks_required(tier: ToolTier) -> u64 {
+    match tier {
+        ToolTier::Hand => MINE_COOLDOWN_TICKS,
+        ToolTier::Wood => 6,
+        ToolTier::Stone => 4,
+        ToolTier::Iron => 3,
+        ToolTier::Diamond => 2,
+        ToolTier::Netherite => 1,
+    }
+}
+
+fn mine_ticks_required_for(block_name: &str, agent: &AgentState) -> u64 {
+    let kind = tool_kind_for_block(block_name);
+    let tier = agent
+        .mainhand
+        .as_ref()
+        .filter(|hand| hand.item.ends_with(kind.suffix()))
+        .map_or_else(
+            || agent.inv.best_tool_tier(kind),
+            |hand| item_tool_tier(&hand.item),
+        );
+    mine_ticks_required(tier)
 }
 
 static HOOK_STATE: LazyLock<Mutex<HookRuntime>> = LazyLock::new(|| Mutex::new(HookRuntime::default()));
@@ -704,7 +844,7 @@ pub fn tick_npc_agents(server: &Arc<Server>) {
     let tick = TICK_SEQ.fetch_add(1, Ordering::Relaxed);
 
     // Expire stale relay subscriber if relay stopped heartbeating.
-    let (respawns_due, active_tags) = {
+    let (respawns_due, active_tags, known_tags) = {
         let Ok(mut state) = HOOK_STATE.lock() else {
             return;
         };
@@ -731,14 +871,30 @@ pub fn tick_npc_agents(server: &Arc<Server>) {
             .filter(|(_, a)| a.task.is_some())
             .map(|(k, _)| k.clone())
             .collect();
-        if tags.is_empty() && state.pending_respawns.is_empty() {
+        let known: Vec<String> = state.agents.keys().cloned().collect();
+        // Keep the motor awake while an agent is registered so ground pickup
+        // works between tasks; `unsubscribe` (AI OFF) still stops it.
+        if known.is_empty() && state.pending_respawns.is_empty() {
             HAS_ACTIVE_WORK.store(false, Ordering::Relaxed);
         }
-        (due, tags)
+        (due, tags, known)
     };
 
     for tag in respawns_due {
+        // Fix B belt-and-braces: relay may have already respawned her.
+        if agent_entity_alive(server, &tag) {
+            continue;
+        }
         let _ = respawn_agent_by_id_or_default(server, Some(&tag));
+    }
+
+    if tick % PICKUP_SCAN_INTERVAL_TICKS == 0 {
+        for tag in &known_tags {
+            if start.elapsed() >= TICK_BUDGET {
+                break;
+            }
+            try_pickup_ground_item(server, tag, start);
+        }
     }
 
     for tag in active_tags {
@@ -747,6 +903,105 @@ pub fn tick_npc_agents(server: &Arc<Server>) {
         }
         step_agent_task(server, &tag, tick);
     }
+}
+
+/// Objective 4: pick up a dropped item lying within 2.5 blocks — despawn the
+/// `ItemEntity`, credit the virtual inventory, auto-equip when it beats what
+/// she holds, and emit `ON_HAND_CONTACT kind="pickup_item"` so she reacts.
+fn try_pickup_ground_item(server: &Arc<Server>, tag: &str, start: Instant) {
+    let Some((world, entity)) = find_entity_by_tag(server, tag) else {
+        return;
+    };
+    let npc_pos = entity.get_entity().pos.load();
+    let mut found: Option<(Arc<dyn EntityBase>, String, u32)> = None;
+    for cand in world.entities.load().iter() {
+        if start.elapsed() >= TICK_BUDGET {
+            break;
+        }
+        let cand_base = cand.get_entity();
+        if *cand_base.entity_type != EntityType::ITEM {
+            continue;
+        }
+        if dist_sq(npc_pos, cand_base.pos.load()) > GROUND_PICKUP_RANGE_SQ {
+            continue;
+        }
+        let Some(item_entity) = cand.cast_any().downcast_ref::<ItemEntity>() else {
+            continue;
+        };
+        let stack = item_entity
+            .get_item_stack()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if stack.is_empty() {
+            continue;
+        }
+        let item_key = normalize_key(&stack.item.registry_key.to_string());
+        if item_key.is_empty() {
+            continue;
+        }
+        found = Some((cand.clone(), item_key, u32::from(stack.item_count)));
+        break;
+    }
+    let Some((item_arc, item_key, count)) = found else {
+        return;
+    };
+    world.remove_entity(item_arc.as_ref());
+    let tags = entity_tags(entity.get_entity());
+    let mut equip: Option<(EquipmentSlot, String, u32)> = None;
+    let agent_name = {
+        let Ok(mut state) = HOOK_STATE.lock() else {
+            return;
+        };
+        let Some(agent) = state.agents.get_mut(tag) else {
+            return;
+        };
+        agent.inv.add(&item_key, count);
+        if is_offhand_item(&item_key) {
+            if agent.offhand.is_none() {
+                let hand = HandItemState {
+                    item: item_key.clone(),
+                    count,
+                };
+                agent.offhand = Some(hand);
+                equip = Some((EquipmentSlot::OFF_HAND, item_key.clone(), count));
+            }
+        } else {
+            let current_dmg = agent
+                .mainhand
+                .as_ref()
+                .map_or(0.0, |hand| weapon_damage_for(&hand.item));
+            let candidate_dmg = weapon_damage_for(&item_key);
+            let better_tool = is_tool_like(&item_key)
+                && (candidate_dmg > current_dmg
+                    || (agent.mainhand.is_none() && candidate_dmg > 0.0));
+            if better_tool {
+                let hand = HandItemState {
+                    item: item_key.clone(),
+                    count: 1,
+                };
+                agent.mainhand = Some(hand);
+                agent.inv.equipped = Some(item_key.clone());
+                equip = Some((EquipmentSlot::MAIN_HAND, item_key.clone(), 1));
+            }
+        }
+        agent.name.clone()
+    };
+    if let Some((slot, item, equip_count)) = equip
+        && let Some(item_ref) = Item::from_registry_key(&item)
+        && let Some(living) = entity.get_living_entity()
+    {
+        set_living_equipment_slot(living, slot, ItemStack::new(equip_count as u8, item_ref));
+    }
+    emit_event(&build_on_hand_contact_event(
+        tag,
+        &tags,
+        &agent_name,
+        "pickup_item",
+        "ground",
+        &item_key,
+        "ok",
+    ));
 }
 
 fn step_agent_task(server: &Arc<Server>, tag: &str, tick: u64) {
@@ -882,10 +1137,12 @@ fn step_agent_task(server: &Arc<Server>, tag: &str, tick: u64) {
                     *last_attack_tick = tick;
                     *strafe_dir = -*strafe_dir;
                     swing_hand(&world, base, false);
+                    // Objective 4: the actually-equipped weapon drives damage
+                    // (knockback rides the MOB_ATTACK damage pipeline).
                     let (dmg, weapon_name) = HOOK_STATE
                         .lock()
                         .ok()
-                        .and_then(|s| s.agents.get(tag).map(|a| a.inv.best_weapon_damage()))
+                        .and_then(|s| s.agents.get(tag).map(equipped_weapon_damage))
                         .unwrap_or((2.0, "bare_hand".to_owned()));
                     let hit = target.living_entity.damage_with_context(
                         target.as_ref(),
@@ -933,7 +1190,18 @@ fn step_agent_task(server: &Arc<Server>, tag: &str, tick: u64) {
                 if *ticks_waited == 1 || *ticks_waited % 5 == 0 {
                     swing_hand(&world, base, false);
                 }
-                if *ticks_waited >= MINE_COOLDOWN_TICKS {
+                // Objective 4: proper tool tier (equipped pickaxe/axe/shovel
+                // first, else best in bag) speeds mining up block by block.
+                let required_ticks = HOOK_STATE
+                    .lock()
+                    .ok()
+                    .and_then(|s| {
+                        s.agents
+                            .get(tag)
+                            .map(|a| mine_ticks_required_for(block_name, a))
+                    })
+                    .unwrap_or(MINE_COOLDOWN_TICKS);
+                if *ticks_waited >= required_ticks {
                     let cur_block = world.get_block(pos);
                     if !cur_block.default_state.is_air() {
                         let drop = canonical_drop_for_block(cur_block.name);
@@ -1463,15 +1731,81 @@ fn handle_command(server: &Arc<Server>, cmd: &NpcCommand, peer: SocketAddr) -> N
             NpcAck::ok(cmd_name, Some(uuid_str))
         }
         "accept_item" => {
+            // Objective 4: a right-click give is a real transfer — consume
+            // from the giver's main hand first (zero duplication). With no
+            // named player she can only equip what she already carries.
             let item_key = normalize_key(cmd.item.as_deref().unwrap_or(""));
             let count = cmd.count.unwrap_or(1).clamp(1, 64);
             if item_key.is_empty() || Item::from_registry_key(&item_key).is_none() {
                 return NpcAck::err(cmd_name, Some(uuid_str), format!("unknown item: {item_key}"));
             }
+            let giver_name = cmd.player.as_deref().map(str::trim).unwrap_or("");
+            let taken = if giver_name.is_empty() {
+                let owned = HOOK_STATE
+                    .lock()
+                    .ok()
+                    .and_then(|s| s.agents.get(&tag_key).map(|a| a.inv.count(&item_key)))
+                    .unwrap_or(0);
+                if owned < count {
+                    return NpcAck::err(
+                        cmd_name,
+                        Some(uuid_str),
+                        format!("not in inventory: {item_key} (have {owned}, need {count})"),
+                    );
+                }
+                count
+            } else {
+                let Some(giver) = server.get_player_by_name(giver_name) else {
+                    return NpcAck::err(
+                        cmd_name,
+                        Some(uuid_str),
+                        format!("giver player not found: {giver_name}"),
+                    );
+                };
+                let mut held = giver.inventory.held_item();
+                let held_key = normalize_key(&held.item.registry_key.to_string());
+                if held.is_empty() || held_key != item_key {
+                    return NpcAck::err(
+                        cmd_name,
+                        Some(uuid_str),
+                        format!("{giver_name} is not holding {item_key}"),
+                    );
+                }
+                let take = gift_take_count(&item_key, count, u32::from(held.item_count));
+                held.decrement(take as u8);
+                giver.inventory.set_held_item(held.clone());
+                // Sync the giver's own client (same pattern as drop_held_item).
+                let inv: Arc<dyn pumpkin_inventory::Inventory> = giver.inventory.clone();
+                let screen_handler = giver
+                    .current_screen_handler
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone();
+                let mut screen = screen_handler
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let selected = giver.inventory.get_selected_slot();
+                if let Some(slot_index) = screen.get_slot_index(&inv, selected as usize) {
+                    screen.set_received_stack(slot_index, held);
+                    screen.send_content_updates();
+                }
+                drop(screen);
+                // Other players see her new hand via equipment sync below.
+                let _ = giver
+                    .living_entity
+                    .send_equipment_changes(&[(EquipmentSlot::MAIN_HAND, giver.inventory.held_item())]);
+                take
+            };
+            let offhand = is_offhand_item(&item_key);
+            let slot = if offhand {
+                EquipmentSlot::OFF_HAND
+            } else {
+                EquipmentSlot::MAIN_HAND
+            };
             if let Some(item_ref) = Item::from_registry_key(&item_key)
                 && let Some(living) = entity.get_living_entity()
             {
-                set_living_equipment_slot(living, EquipmentSlot::MAIN_HAND, ItemStack::new(count as u8, item_ref));
+                set_living_equipment_slot(living, slot.clone(), ItemStack::new(taken as u8, item_ref));
             }
             let tags = entity_tags(base);
             if let Ok(mut state) = HOOK_STATE.lock() {
@@ -1479,28 +1813,44 @@ fn handle_command(server: &Arc<Server>, cmd: &NpcCommand, peer: SocketAddr) -> N
                     .agents
                     .entry(tag_key.clone())
                     .or_insert_with(|| AgentState::new(agent_name.clone()));
-                entry.inv.add(&item_key, count);
-                entry.mainhand = Some(HandItemState { item: item_key.clone(), count });
-                entry.inv.equipped = Some(item_key.clone());
+                if !giver_name.is_empty() {
+                    entry.inv.add(&item_key, taken);
+                }
+                let hand = HandItemState {
+                    item: item_key.clone(),
+                    count: taken,
+                };
+                if offhand {
+                    entry.offhand = Some(hand);
+                } else {
+                    entry.mainhand = Some(hand);
+                    entry.inv.equipped = Some(item_key.clone());
+                }
             }
             emit_event(&build_on_hand_contact_event(
                 &tag_key,
                 &tags,
                 &agent_name,
                 "accept_item",
-                cmd.player.as_deref().unwrap_or("player"),
+                if giver_name.is_empty() { "player" } else { giver_name },
                 &item_key,
                 "ok",
             ));
             NpcAck::ok(cmd_name, Some(uuid_str))
         }
         "drop_item" => {
+            // Objective 4: hand the item back for real — spawn an actual
+            // ground `ItemEntity` at her feet instead of vanishing it.
             let item_key = normalize_key(cmd.item.as_deref().unwrap_or(""));
             let count = cmd.count.unwrap_or(1).clamp(1, 64);
             if item_key.is_empty() {
                 return NpcAck::err(cmd_name, Some(uuid_str), "missing item");
             }
-            let removed = HOOK_STATE
+            let Some(item_ref) = Item::from_registry_key(&item_key) else {
+                return NpcAck::err(cmd_name, Some(uuid_str), format!("unknown item: {item_key}"));
+            };
+            // (removed, clear_main_hand, clear_off_hand)
+            let outcome = HOOK_STATE
                 .lock()
                 .ok()
                 .map(|mut s| {
@@ -1509,18 +1859,34 @@ fn handle_command(server: &Arc<Server>, cmd: &NpcCommand, peer: SocketAddr) -> N
                         .entry(tag_key.clone())
                         .or_insert_with(|| AgentState::new(agent_name.clone()));
                     let ok = a.inv.remove(&item_key, count);
-                    if ok && a.mainhand.as_ref().is_some_and(|h| h.item == item_key) {
+                    let empty_now = ok && a.inv.count(&item_key) == 0;
+                    let clear_main = empty_now
+                        && a.mainhand.as_ref().is_some_and(|h| h.item == item_key);
+                    if clear_main {
                         a.mainhand = None;
                         a.inv.equipped = None;
                     }
-                    ok
+                    let clear_off = empty_now
+                        && a.offhand.as_ref().is_some_and(|h| h.item == item_key);
+                    if clear_off {
+                        a.offhand = None;
+                    }
+                    (ok, clear_main, clear_off)
                 })
-                .unwrap_or(false);
-            if !removed {
+                .unwrap_or((false, false, false));
+            if !outcome.0 {
                 return NpcAck::err(cmd_name, Some(uuid_str), format!("insufficient {item_key}"));
             }
-            if let Some(living) = entity.get_living_entity() {
+            base.spawn_at_location(ItemStack::new(count as u8, item_ref));
+            if outcome.1
+                && let Some(living) = entity.get_living_entity()
+            {
                 set_living_equipment_slot(living, EquipmentSlot::MAIN_HAND, ItemStack::EMPTY.clone());
+            }
+            if outcome.2
+                && let Some(living) = entity.get_living_entity()
+            {
+                set_living_equipment_slot(living, EquipmentSlot::OFF_HAND, ItemStack::EMPTY.clone());
             }
             let tags = entity_tags(base);
             emit_event(&build_on_hand_contact_event(
@@ -2226,6 +2592,17 @@ fn respawn_agent_entity(
     invulnerable: bool,
     movable: bool,
 ) -> Result<String, String> {
+    // Fix B: any completed respawn (relay `respawn` command or tick fallback)
+    // cancels the delayed pending fallback for this tag, and duplicate
+    // claims inside the debounce window are refused — no double flicker.
+    {
+        let Ok(mut state) = HOOK_STATE.lock() else {
+            return Err("hook state locked".to_owned());
+        };
+        if !try_claim_respawn(&mut state, tag, Instant::now()) {
+            return Err(format!("respawn debounced for {tag}"));
+        }
+    }
     let dimension = match dim {
         1 => Dimension::THE_NETHER,
         2 => Dimension::THE_END,
@@ -3021,5 +3398,65 @@ mod tests {
         .expect("should step up cleanly onto 1-block ledge");
         assert!((stepped.y - 66.0).abs() < 1e-6);
         assert!(stepped.x > 0.5);
+    }
+
+    #[test]
+    fn manual_respawn_cancels_pending_fallback_and_debounces() {
+        // Fix B regression: relay respawn must clear the queued fallback and
+        // a second claim inside 2s must be refused (no double flicker).
+        let mut state = HookRuntime::default();
+        state.pending_respawns.push(PendingRespawn {
+            tag: "freedom_guide_npc".to_owned(),
+            due_at: Instant::now(),
+        });
+        let now = Instant::now();
+        assert!(try_claim_respawn(&mut state, "freedom_guide_npc", now));
+        assert!(state.pending_respawns.is_empty());
+        assert!(!try_claim_respawn(&mut state, "freedom_guide_npc", now));
+        assert!(try_claim_respawn(
+            &mut state,
+            "freedom_guide_npc",
+            now + Duration::from_secs(3)
+        ));
+        // Other tags are unaffected by the debounce.
+        assert!(try_claim_respawn(&mut state, "other_tag", now));
+    }
+
+    #[test]
+    fn gift_rules_consume_once_and_route_offhand() {
+        assert!(is_offhand_item("shield"));
+        assert!(is_offhand_item("totem_of_undying"));
+        assert!(is_offhand_item("torch"));
+        assert!(!is_offhand_item("diamond_sword"));
+        // Tool give consumes exactly 1; stackable gift consumes requested.
+        assert_eq!(gift_take_count("diamond_sword", 64, 1), 1);
+        assert_eq!(gift_take_count("bread", 3, 16), 3);
+        assert_eq!(gift_take_count("bread", 64, 16), 16);
+        assert_eq!(gift_take_count("bread", 1, 0), 0);
+    }
+
+    #[test]
+    fn tool_tiers_speed_mining_and_equipped_weapon_drives_damage() {
+        assert_eq!(mine_ticks_required(ToolTier::Hand), 10);
+        assert!(mine_ticks_required(ToolTier::Iron) < mine_ticks_required(ToolTier::Wood));
+        assert_eq!(mine_ticks_required(ToolTier::Netherite), 1);
+        assert_eq!(tool_kind_for_block("oak_log"), ToolKind::Axe);
+        assert_eq!(tool_kind_for_block("dirt"), ToolKind::Shovel);
+        assert_eq!(tool_kind_for_block("iron_ore"), ToolKind::Pickaxe);
+
+        let mut agent = AgentState::new("Chisa".to_owned());
+        agent.inv.add("diamond_sword", 1);
+        agent.mainhand = Some(HandItemState {
+            item: "diamond_sword".to_owned(),
+            count: 1,
+        });
+        let (dmg, name) = equipped_weapon_damage(&agent);
+        assert_eq!(dmg, 7.0);
+        assert_eq!(name, "diamond_sword");
+        // Bare hand falls back to the bag's best weapon.
+        agent.mainhand = None;
+        let (dmg, name) = equipped_weapon_damage(&agent);
+        assert_eq!(dmg, 7.0);
+        assert_eq!(name, "diamond_sword");
     }
 }
