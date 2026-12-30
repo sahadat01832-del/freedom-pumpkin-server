@@ -318,9 +318,9 @@ impl pumpkin_protocol::ClientPacket for CGhostRecipeDisplay<'_> {
     }
 }
 
-impl pumpkin_protocol::java::packet::MultiVersionJavaPacket for CGhostRecipeDisplay<'_> {
+impl pumpkin_protocol::MultiVersionJavaPacket for CGhostRecipeDisplay<'_> {
     fn to_id(version: pumpkin_util::version::JavaMinecraftVersion) -> i32 {
-        <pumpkin_protocol::java::client::play::CPlaceGhostRecipe<'_> as pumpkin_protocol::java::packet::MultiVersionJavaPacket>::to_id(version)
+        <pumpkin_protocol::java::client::play::CPlaceGhostRecipe<'_> as pumpkin_protocol::MultiVersionJavaPacket>::to_id(version)
     }
 }
 

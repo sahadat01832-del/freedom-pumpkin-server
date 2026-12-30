@@ -62,7 +62,7 @@ mod player_position;
 mod player_remove;
 mod player_spawn_data;
 mod player_spawn_position;
-mod recipe_book_add;
+pub mod recipe_book_add;
 mod recipe_book_settings;
 mod remove_entities;
 mod remove_mob_effect;

@@ -593,7 +593,7 @@ pub fn encode_recipe_display_by_id(
     };
     match dyn_recipe {
         DynamicRecipe::Crafting(crafting) => match crafting {
-            OwnedCraftingRecipe::Shaped {
+            crate::codec::recipe::OwnedCraftingRecipe::Shaped {
                 pattern,
                 key,
                 result,
@@ -620,7 +620,7 @@ pub fn encode_recipe_display_by_id(
                 write_item_slot_display(&mut out, crafting_table, version)?;
                 Ok(Some(out))
             }
-            OwnedCraftingRecipe::Shapeless {
+            crate::codec::recipe::OwnedCraftingRecipe::Shapeless {
                 ingredients,
                 result,
                 ..
@@ -651,6 +651,7 @@ pub fn encode_recipe_display_by_id(
             out.write_f32_be(cooking.experience)?;
             Ok(Some(out))
         }
+        _ => Ok(None),
     }
 }
 
