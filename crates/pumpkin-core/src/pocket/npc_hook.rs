@@ -1172,11 +1172,14 @@ fn step_agent_instinct(server: &Arc<Server>, tag: &str, tick: u64) {
             }
         }
         InstinctChoice::HarvestCrops => {
-            let targets = find_nearby_blocks(&world, cur_pos, 10, 3, 4, is_crop_block);
+            let targets = find_nearby_blocks(&world, cur_pos, 18, 4, 4, is_crop_block);
             if !targets.is_empty() {
+                if let Some(m) = entity.cast_any().downcast_ref::<MannequinEntity>() {
+                    m.set_immovable(false);
+                }
+                base.set_has_no_gravity(false);
                 let first = targets[0].0;
-                let tv = Vector3::new(f64::from(first.0.x) + 0.5, f64::from(first.0.y) + 0.5, f64::from(first.0.z) + 0.5);
-                let path = compute_path(&world, cur_pos, tv).into();
+                let path = compute_path_to_block(&world, cur_pos, first).into();
                 set_agent_task(
                     tag,
                     &agent_name,
@@ -1192,11 +1195,14 @@ fn step_agent_instinct(server: &Arc<Server>, tag: &str, tick: u64) {
             }
         }
         InstinctChoice::ChopTree => {
-            let targets = find_nearby_blocks(&world, cur_pos, 12, 7, 3, is_log_block);
+            let targets = find_nearby_blocks(&world, cur_pos, 24, 8, 3, is_log_block);
             if !targets.is_empty() {
+                if let Some(m) = entity.cast_any().downcast_ref::<MannequinEntity>() {
+                    m.set_immovable(false);
+                }
+                base.set_has_no_gravity(false);
                 let first = targets[0].0;
-                let tv = Vector3::new(f64::from(first.0.x) + 0.5, f64::from(first.0.y) + 0.5, f64::from(first.0.z) + 0.5);
-                let path = compute_path(&world, cur_pos, tv).into();
+                let path = compute_path_to_block(&world, cur_pos, first).into();
                 set_agent_task(
                     tag,
                     &agent_name,
@@ -1212,13 +1218,16 @@ fn step_agent_instinct(server: &Arc<Server>, tag: &str, tick: u64) {
             }
         }
         InstinctChoice::MineStone => {
-            let targets = find_nearby_blocks(&world, cur_pos, 10, 4, 2, |b| {
+            let targets = find_nearby_blocks(&world, cur_pos, 20, 6, 2, |b| {
                 b == "stone" || b == "coal_ore" || b == "iron_ore"
             });
             if !targets.is_empty() {
+                if let Some(m) = entity.cast_any().downcast_ref::<MannequinEntity>() {
+                    m.set_immovable(false);
+                }
+                base.set_has_no_gravity(false);
                 let first = targets[0].0;
-                let tv = Vector3::new(f64::from(first.0.x) + 0.5, f64::from(first.0.y) + 0.5, f64::from(first.0.z) + 0.5);
-                let path = compute_path(&world, cur_pos, tv).into();
+                let path = compute_path_to_block(&world, cur_pos, first).into();
                 set_agent_task(
                     tag,
                     &agent_name,
@@ -1646,9 +1655,25 @@ fn step_agent_task(server: &Arc<Server>, tag: &str, tick: u64) {
             broadcast_rotation(&world, base, yaw, pitch);
             if dist_sq(cur_pos, target_vec) > REACH_DIST_SQ {
                 if path.is_empty() {
-                    *path = compute_path(&world, cur_pos, target_vec).into();
+                    *path = compute_path_to_block(&world, cur_pos, pos).into();
                 }
+                let prev_pos = cur_pos;
                 advance_along_path(&world, entity.as_ref(), cur_pos, target_vec, 0.28, path);
+                let after_pos = base.pos.load();
+                if horizontal_dist_sq(prev_pos, after_pos) < 0.0025 {
+                    *ticks_waited += 1;
+                    if *ticks_waited >= 30 {
+                        // Target block is unreachable (e.g. treetop or sealed cave); skip it cleanly.
+                        targets.pop_front();
+                        *ticks_waited = 0;
+                        path.clear();
+                        if targets.is_empty() {
+                            keep_task = false;
+                        }
+                    }
+                } else {
+                    *ticks_waited = 0;
+                }
             } else {
                 *ticks_waited += 1;
                 if *ticks_waited == 1 || *ticks_waited % 5 == 0 {
@@ -1934,12 +1959,22 @@ fn handle_command(server: &Arc<Server>, cmd: &NpcCommand, peer: SocketAddr) -> N
     // Commands that don't require an already-spawned entity:
     match cmd_name.as_str() {
         "subscribe" => {
+            let mut sync_positions = false;
             if let Ok(mut state) = HOOK_STATE.lock() {
                 let changed = state.subscriber.map(|(a, _)| a) != Some(peer);
                 state.subscriber = Some((peer, Instant::now()));
                 HAS_SUBSCRIBER.store(true, Ordering::Relaxed);
                 if changed {
                     info!("[NPC_HOOK] relay subscribed from {peer}");
+                    sync_positions = true;
+                }
+            }
+            if sync_positions {
+                let cfg = load_agents_config(Path::new(DEFAULT_AI_AGENTS_PATH));
+                for agent in cfg.active_agents() {
+                    if let Some((_w, ent)) = find_entity_by_tag(server, agent.effective_tag()) {
+                        maybe_emit_on_pos(ent.get_entity(), true);
+                    }
                 }
             }
             return NpcAck::ok(cmd_name, None);
@@ -2757,13 +2792,16 @@ fn handle_command(server: &Arc<Server>, cmd: &NpcCommand, peer: SocketAddr) -> N
         "chop_tree" => {
             let from = base.pos.load();
             let max_n = cmd.count.unwrap_or(6).clamp(1, 20) as usize;
-            let targets = find_nearby_blocks(&world, from, 12, 8, max_n, is_log_block);
+            let targets = find_nearby_blocks(&world, from, 28, 10, max_n, is_log_block);
             if targets.is_empty() {
-                return NpcAck::err(cmd_name, Some(uuid_str), "no tree logs within 12 blocks");
+                return NpcAck::err(cmd_name, Some(uuid_str), "no tree logs within 28 blocks");
             }
+            if let Some(m) = entity.cast_any().downcast_ref::<MannequinEntity>() {
+                m.set_immovable(false);
+            }
+            base.set_has_no_gravity(false);
             let first = targets[0].0;
-            let target_vec = Vector3::new(f64::from(first.0.x) + 0.5, f64::from(first.0.y) + 0.5, f64::from(first.0.z) + 0.5);
-            let path = compute_path(&world, from, target_vec).into();
+            let path = compute_path_to_block(&world, from, first).into();
             let found = targets.len();
             set_agent_task(
                 &tag_key,
@@ -2785,7 +2823,7 @@ fn handle_command(server: &Arc<Server>, cmd: &NpcCommand, peer: SocketAddr) -> N
             let from = base.pos.load();
             let raw = normalize_key(cmd.block.as_deref().or(cmd.item.as_deref()).unwrap_or("stone"));
             let max_n = cmd.count.unwrap_or(4).clamp(1, 16) as usize;
-            let targets = find_nearby_blocks(&world, from, 12, 5, max_n, |bname| {
+            let targets = find_nearby_blocks(&world, from, 28, 10, max_n, |bname| {
                 match raw.as_str() {
                     "wood" | "tree" | "log" | "logs" => is_log_block(bname),
                     "ore" | "ores" => is_ore_block(bname),
@@ -2795,9 +2833,10 @@ fn handle_command(server: &Arc<Server>, cmd: &NpcCommand, peer: SocketAddr) -> N
                 }
             });
             if targets.is_empty() {
-                return NpcAck::err(cmd_name, Some(uuid_str), format!("no '{raw}' found within 12 blocks"));
+                return NpcAck::err(cmd_name, Some(uuid_str), format!("no '{raw}' found within 28 blocks"));
             }
             let first_block = world.get_block(&targets[0].0);
+            let mut equipped_tool: Option<String> = None;
             let prereqs = HOOK_STATE
                 .lock()
                 .ok()
@@ -2806,10 +2845,90 @@ fn handle_command(server: &Arc<Server>, cmd: &NpcCommand, peer: SocketAddr) -> N
                         .agents
                         .entry(tag_key.clone())
                         .or_insert_with(|| AgentState::new(agent_name.clone()));
+                    // Auto-craft and auto-smelt any prerequisite tools we already have materials for!
+                    for _ in 0..8 {
+                        let steps = resolve_mining_prerequisites(first_block, &a.inv);
+                        if steps.is_empty() {
+                            break;
+                        }
+                        let mut progressed = false;
+                        for step in steps {
+                            match step {
+                                PrereqStep::CraftItem { item, .. } => {
+                                    if craft_from_inventory(item, &mut a.inv).is_ok() {
+                                        if item.ends_with("_pickaxe") {
+                                            a.inv.equipped = Some(item.to_owned());
+                                            a.mainhand = Some(HandItemState {
+                                                item: item.to_owned(),
+                                                count: 1,
+                                            });
+                                            equipped_tool = Some(item.to_owned());
+                                        }
+                                        progressed = true;
+                                        break;
+                                    }
+                                }
+                                PrereqStep::SmeltItem { input, count, .. } => {
+                                    if smelt_from_inventory(input, count, &mut a.inv).is_ok() {
+                                        progressed = true;
+                                        break;
+                                    }
+                                }
+                                PrereqStep::GatherBlock { .. } => break,
+                            }
+                        }
+                        if !progressed {
+                            break;
+                        }
+                    }
                     resolve_mining_prerequisites(first_block, &a.inv)
                 })
                 .unwrap_or_default();
+            if let Some(ref tool_name) = equipped_tool
+                && let Some(living) = entity.get_living_entity()
+                && let Some(iref) = Item::from_registry_key(tool_name)
+            {
+                set_living_equipment_slot(living, EquipmentSlot::MAIN_HAND, ItemStack::new(1, iref));
+            }
+            if let Some(m) = entity.cast_any().downcast_ref::<MannequinEntity>() {
+                m.set_immovable(false);
+            }
+            base.set_has_no_gravity(false);
             if !prereqs.is_empty() {
+                // Auto-chain: if the first missing step is gathering wood/stone/ore, go gather it right now!
+                if let Some(PrereqStep::GatherBlock { block: prereq_blk, count: prereq_cnt }) = prereqs.first().cloned() {
+                    let pre_targets = find_nearby_blocks(&world, from, 28, 10, (prereq_cnt as usize).clamp(1, 12), |bname| {
+                        match prereq_blk {
+                            "oak_log" => is_log_block(bname),
+                            "cobblestone" => bname == "stone" || bname == "cobblestone" || bname == "deepslate",
+                            other => bname == other || bname.ends_with(other),
+                        }
+                    });
+                    if !pre_targets.is_empty() {
+                        let first_pre = pre_targets[0].0;
+                        let pre_path = compute_path_to_block(&world, from, first_pre).into();
+                        let found_pre = pre_targets.len();
+                        set_agent_task(
+                            &tag_key,
+                            &agent_name,
+                            Some(AgentTask::GatherQueue {
+                                label: format!("prereq_{prereq_blk}"),
+                                targets: pre_targets.into(),
+                                ticks_waited: 0,
+                                collected: 0,
+                                replant_crops: false,
+                                path: pre_path,
+                            }),
+                        );
+                        let mut ack = NpcAck::ok(cmd_name, Some(uuid_str));
+                        ack.status = Some(json!({
+                            "queued": found_pre,
+                            "auto_prereq": prereq_blk,
+                            "for_block": raw
+                        }));
+                        return ack;
+                    }
+                }
                 let summary: Vec<String> = prereqs
                     .iter()
                     .take(3)
@@ -2826,8 +2945,7 @@ fn handle_command(server: &Arc<Server>, cmd: &NpcCommand, peer: SocketAddr) -> N
                 );
             }
             let first = targets[0].0;
-            let target_vec = Vector3::new(f64::from(first.0.x) + 0.5, f64::from(first.0.y) + 0.5, f64::from(first.0.z) + 0.5);
-            let path = compute_path(&world, from, target_vec).into();
+            let path = compute_path_to_block(&world, from, first).into();
             let found = targets.len();
             set_agent_task(
                 &tag_key,
@@ -2848,13 +2966,16 @@ fn handle_command(server: &Arc<Server>, cmd: &NpcCommand, peer: SocketAddr) -> N
         "farm" => {
             let from = base.pos.load();
             let max_n = cmd.count.unwrap_or(8).clamp(1, 20) as usize;
-            let targets = find_nearby_blocks(&world, from, 10, 3, max_n, is_crop_block);
+            let targets = find_nearby_blocks(&world, from, 24, 5, max_n, is_crop_block);
             if targets.is_empty() {
-                return NpcAck::err(cmd_name, Some(uuid_str), "no crops within 10 blocks");
+                return NpcAck::err(cmd_name, Some(uuid_str), "no crops within 24 blocks");
             }
+            if let Some(m) = entity.cast_any().downcast_ref::<MannequinEntity>() {
+                m.set_immovable(false);
+            }
+            base.set_has_no_gravity(false);
             let first = targets[0].0;
-            let target_vec = Vector3::new(f64::from(first.0.x) + 0.5, f64::from(first.0.y) + 0.5, f64::from(first.0.z) + 0.5);
-            let path = compute_path(&world, from, target_vec).into();
+            let path = compute_path_to_block(&world, from, first).into();
             let found = targets.len();
             set_agent_task(
                 &tag_key,
@@ -3709,6 +3830,44 @@ fn compute_path(world: &World, from: Vector3<f64>, to: Vector3<f64>) -> Vec<Grid
     let goal = GridPos::new(to.x.floor() as i32, to.y.floor() as i32, to.z.floor() as i32);
     find_local_path(start, goal, MAX_ASTAR_NODES, |p| is_standable_world(world, p))
         .unwrap_or_default()
+}
+
+/// Finds a path to the nearest standable cell within reach of a solid target block
+/// (logs, ores, stone, crops, blueprint placement spots) instead of pathing into the block itself.
+fn compute_path_to_block(world: &World, from: Vector3<f64>, block_pos: BlockPos) -> Vec<GridPos> {
+    let start = GridPos::new(from.x.floor() as i32, from.y.floor() as i32, from.z.floor() as i32);
+    let bx = block_pos.0.x;
+    let by = block_pos.0.y;
+    let bz = block_pos.0.z;
+    let target_center = Vector3::new(f64::from(bx) + 0.5, f64::from(by) + 0.5, f64::from(bz) + 0.5);
+    let mut candidates: Vec<(i64, GridPos)> = Vec::new();
+    for dy in -3..=2 {
+        for dx in -3..=3 {
+            for dz in -3..=3 {
+                let cand = GridPos::new(bx + dx, by + dy, bz + dz);
+                let cp = Vector3::new(f64::from(cand.x) + 0.5, f64::from(cand.y) + 0.5, f64::from(cand.z) + 0.5);
+                if dist_sq(cp, target_center) > REACH_DIST_SQ - 1.0 {
+                    continue;
+                }
+                if is_standable_world(world, cand) {
+                    let d_from = (cand.x - start.x).pow(2) + (cand.y - start.y).pow(2) * 2 + (cand.z - start.z).pow(2);
+                    candidates.push((i64::from(d_from), cand));
+                }
+            }
+        }
+    }
+    candidates.sort_by_key(|(d, _)| *d);
+    for (_, cand) in candidates.into_iter().take(4) {
+        if cand == start {
+            return Vec::new();
+        }
+        if let Some(path) = find_local_path(start, cand, MAX_ASTAR_NODES, |p| is_standable_world(world, p))
+            && !path.is_empty()
+        {
+            return path;
+        }
+    }
+    compute_path(world, from, target_center)
 }
 
 fn is_standable_world(world: &World, pos: GridPos) -> bool {
