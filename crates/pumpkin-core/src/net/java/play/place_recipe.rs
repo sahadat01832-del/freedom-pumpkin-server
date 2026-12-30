@@ -257,18 +257,25 @@ impl JavaClient {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clone();
-            screen_handler_arc
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .send_content_updates();
+            let sync_id = {
+                let mut h = screen_handler_arc
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                h.send_content_updates();
+                i32::from(h.sync_id())
+            };
+            send_ghost_recipe(self, sync_id, target_id, &dynamic_recipes);
             return;
         }
 
         // Fill each grid slot with exactly `amount_to_craft` matching items.
+        let mut missing_any = false;
         for (idx, ing) in ingredient_slots.iter().enumerate() {
             let Some(ingredient) = ing else { continue };
             let taken = take_n_ingredient(&player.inventory, ingredient, amount_to_craft);
-            if !taken.is_empty() {
+            if taken.is_empty() {
+                missing_any = true;
+            } else {
                 crafting_inv.set_stack(idx, taken);
             }
         }
@@ -278,9 +285,67 @@ impl JavaClient {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
-        screen_handler_arc
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .send_content_updates();
+        let sync_id = {
+            let mut h = screen_handler_arc
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            h.send_content_updates();
+            i32::from(h.sync_id())
+        };
+        if missing_any {
+            send_ghost_recipe(self, sync_id, target_id, &dynamic_recipes);
+        }
+    }
+}
+
+struct CGhostRecipeDisplay<'a> {
+    container_id: i32,
+    display_bytes: &'a [u8],
+}
+
+impl pumpkin_protocol::ClientPacket for CGhostRecipeDisplay<'_> {
+    fn write_packet_data(
+        &self,
+        mut write: impl std::io::Write,
+        version: &pumpkin_util::version::JavaMinecraftVersion,
+    ) -> Result<(), pumpkin_protocol::ser::WritingError> {
+        use pumpkin_protocol::ser::NetworkWriteExt;
+        write.write_container_id(&pumpkin_protocol::codec::var_int::VarInt(self.container_id), version)?;
+        write.write_all(self.display_bytes).map_err(|e| {
+            pumpkin_protocol::ser::WritingError::Message(format!("ghost recipe bytes: {e}"))
+        })?;
+        Ok(())
+    }
+}
+
+impl pumpkin_protocol::java::packet::MultiVersionJavaPacket for CGhostRecipeDisplay<'_> {
+    fn to_id(version: pumpkin_util::version::JavaMinecraftVersion) -> i32 {
+        <pumpkin_protocol::java::client::play::CPlaceGhostRecipe<'_> as pumpkin_protocol::java::packet::MultiVersionJavaPacket>::to_id(version)
+    }
+}
+
+fn send_ghost_recipe(
+    client: &JavaClient,
+    sync_id: i32,
+    target_id: usize,
+    dynamic_recipes: &[crate::server::recipe::DynamicRecipe],
+) {
+    let version = client.version.load();
+    let Ok(Some(display_bytes)) =
+        pumpkin_protocol::java::client::play::recipe_book_add::encode_recipe_display_by_id(
+            target_id,
+            dynamic_recipes,
+            version,
+        )
+    else {
+        return;
+    };
+    let pkt = CGhostRecipeDisplay {
+        container_id: sync_id,
+        display_bytes: &display_bytes,
+    };
+    let mut buf = Vec::with_capacity(display_bytes.len() + 16);
+    if client.write_packet(&pkt, &mut buf).is_ok() {
+        client.try_enqueue_packet(bytes::Bytes::from(buf));
     }
 }
