@@ -246,6 +246,14 @@ struct AgentState {
     last_pos_emit: Option<Instant>,
     last_attacker_pos: Option<Vector3<f64>>,
     last_eat: Option<Instant>,
+    /// Next server tick when idle free-will instinct may pick a new activity.
+    next_instinct_tick: u64,
+    /// Anchor position for safe autonomous wandering (set on first spawn/seen).
+    home_pos: Option<Vector3<f64>>,
+    /// Simple deterministic PRNG seed per agent for varied natural behavior.
+    instinct_rng: u64,
+    /// Prevents repeated social gestures at the same player.
+    last_social_tick: u64,
 }
 
 impl AgentState {
@@ -264,7 +272,20 @@ impl AgentState {
             last_pos_emit: None,
             last_attacker_pos: None,
             last_eat: None,
+            next_instinct_tick: 0,
+            home_pos: None,
+            instinct_rng: 0x9E37_79B9_7F4A_7C15,
+            last_social_tick: 0,
         }
+    }
+
+    fn next_rand(&mut self) -> u64 {
+        let mut x = self.instinct_rng;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.instinct_rng = if x == 0 { 0xCAFE_BABE_1234_5678 } else { x };
+        self.instinct_rng
     }
 
     fn hand_state_json(&self) -> Value {
@@ -946,6 +967,329 @@ pub fn tick_npc_agents(server: &Arc<Server>) {
             break;
         }
         step_agent_task(server, &tag, tick);
+    }
+
+    // Pure Free Will + Survival Instinct (runs every 40 ticks = 2.0s only when
+    // AI relay is subscribed, 0% CPU when AI is OFF, bounded by TICK_BUDGET).
+    if HAS_SUBSCRIBER.load(Ordering::Relaxed) && tick % 40 == 0 {
+        for tag in &known_tags {
+            if start.elapsed() >= TICK_BUDGET {
+                break;
+            }
+            step_agent_instinct(server, tag, tick);
+        }
+    }
+}
+
+/// Pure helper: chooses a safe autonomous instinct action kind without world IO.
+#[derive(Debug, PartialEq, Eq)]
+enum InstinctChoice {
+    Eat,
+    CookFood,
+    CraftPlanks,
+    CraftSticks,
+    CraftWoodenPickaxe,
+    HarvestCrops,
+    ChopTree,
+    MineStone,
+    GreetPlayer,
+    Wander,
+    Rest,
+}
+
+fn choose_instinct(
+    hp_ratio: f32,
+    has_raw_food: bool,
+    has_fuel: bool,
+    log_count: u32,
+    plank_count: u32,
+    stick_count: u32,
+    cobble_count: u32,
+    food_count: u32,
+    pickaxe_tier: ToolTier,
+    can_greet_player: bool,
+    outside_spawn_safe: bool,
+    roll: u64,
+) -> InstinctChoice {
+    if hp_ratio < 0.80 && food_count > 0 {
+        return InstinctChoice::Eat;
+    }
+    if food_count == 0 && has_raw_food && has_fuel {
+        return InstinctChoice::CookFood;
+    }
+    if pickaxe_tier == ToolTier::Hand {
+        if plank_count >= 3 && stick_count >= 2 {
+            return InstinctChoice::CraftWoodenPickaxe;
+        }
+        if plank_count >= 2 && stick_count < 2 {
+            return InstinctChoice::CraftSticks;
+        }
+        if log_count >= 1 && plank_count < 5 {
+            return InstinctChoice::CraftPlanks;
+        }
+    }
+    if can_greet_player && roll % 4 == 0 {
+        return InstinctChoice::GreetPlayer;
+    }
+    let r = roll % 10;
+    if outside_spawn_safe && food_count < 4 && r < 2 {
+        return InstinctChoice::HarvestCrops;
+    }
+    if outside_spawn_safe && log_count < 4 && r < 4 {
+        return InstinctChoice::ChopTree;
+    }
+    if outside_spawn_safe && pickaxe_tier >= ToolTier::Wood && cobble_count < 6 && r < 5 {
+        return InstinctChoice::MineStone;
+    }
+    if r < 8 {
+        return InstinctChoice::Wander;
+    }
+    InstinctChoice::Rest
+}
+
+fn step_agent_instinct(server: &Arc<Server>, tag: &str, tick: u64) {
+    let Some((world, entity)) = find_entity_by_tag(server, tag) else {
+        return;
+    };
+    let base = entity.get_entity();
+    let cur_pos = base.pos.load();
+    let hp_ratio = entity
+        .get_living_entity()
+        .map(|l| l.health.load() / l.get_max_health().max(1.0))
+        .unwrap_or(1.0);
+
+    // Quick lock check: skip if busy or still on natural pause cooldown.
+    let (choice, home, agent_name) = {
+        let Ok(mut state) = HOOK_STATE.lock() else {
+            return;
+        };
+        let Some(a) = state.agents.get_mut(tag) else {
+            return;
+        };
+        if a.task.is_some() || tick < a.next_instinct_tick {
+            return;
+        }
+        if a.home_pos.is_none() {
+            a.home_pos = Some(cur_pos);
+        }
+        let home = a.home_pos.unwrap_or(cur_pos);
+        let log_count: u32 = a
+            .inv
+            .items
+            .iter()
+            .filter(|(k, _)| is_log_block(k))
+            .map(|(_, v)| *v)
+            .sum();
+        let plank_count: u32 = a
+            .inv
+            .items
+            .iter()
+            .filter(|(k, _)| k.ends_with("_planks"))
+            .map(|(_, v)| *v)
+            .sum();
+        let stick_count = a.inv.count("stick");
+        let cobble_count = a.inv.count("cobblestone");
+        let food_count = ["golden_apple", "cooked_beef", "cooked_porkchop", "bread", "apple", "carrot", "baked_potato"]
+            .into_iter()
+            .map(|f| a.inv.count(f))
+            .sum();
+        let has_raw_food = ["beef", "porkchop", "chicken", "mutton", "cod", "salmon", "potato"]
+            .into_iter()
+            .any(|f| a.inv.count(f) > 0);
+        let has_fuel = a.inv.count("coal") > 0 || a.inv.count("charcoal") > 0 || plank_count > 0 || log_count > 0;
+        let pick_tier = a.inv.best_tool_tier(ToolKind::Pickaxe);
+        let can_greet = tick.saturating_sub(a.last_social_tick) >= 400
+            && server.get_all_players().into_iter().any(|p| {
+                p.world().dimension.minecraft_name == world.dimension.minecraft_name
+                    && horizontal_dist_sq(cur_pos, p.living_entity.entity.pos.load()) <= 8.0 * 8.0
+            });
+        // Protect immediate spawn plaza (6m around home anchor) from auto-digging.
+        let outside_spawn_safe = horizontal_dist_sq(cur_pos, home) >= 6.0 * 6.0;
+        let roll = a.next_rand();
+        let ch = choose_instinct(
+            hp_ratio,
+            has_raw_food,
+            has_fuel,
+            log_count,
+            plank_count,
+            stick_count,
+            cobble_count,
+            food_count,
+            pick_tier,
+            can_greet,
+            outside_spawn_safe,
+            roll,
+        );
+        // Natural pacing: 5s–12s pause between free-will instincts.
+        a.next_instinct_tick = tick + 100 + (roll % 140);
+        (ch, home, a.name.clone())
+    };
+
+    match choice {
+        InstinctChoice::Eat => {
+            if let Some(living) = entity.get_living_entity() {
+                try_auto_eat(tag, living);
+            }
+        }
+        InstinctChoice::CookFood => {
+            if let Ok(mut state) = HOOK_STATE.lock()
+                && let Some(a) = state.agents.get_mut(tag)
+            {
+                for raw in ["beef", "porkchop", "chicken", "mutton", "cod", "salmon", "potato"] {
+                    if a.inv.count(raw) > 0 && smelt_from_inventory(raw, 2, &mut a.inv).is_ok() {
+                        break;
+                    }
+                }
+            }
+        }
+        InstinctChoice::CraftPlanks => {
+            if let Ok(mut state) = HOOK_STATE.lock()
+                && let Some(a) = state.agents.get_mut(tag)
+            {
+                let _ = craft_from_inventory("oak_planks", &mut a.inv);
+            }
+        }
+        InstinctChoice::CraftSticks => {
+            if let Ok(mut state) = HOOK_STATE.lock()
+                && let Some(a) = state.agents.get_mut(tag)
+            {
+                let _ = craft_from_inventory("stick", &mut a.inv);
+            }
+        }
+        InstinctChoice::CraftWoodenPickaxe => {
+            if let Ok(mut state) = HOOK_STATE.lock()
+                && let Some(a) = state.agents.get_mut(tag)
+                && craft_from_inventory("wooden_pickaxe", &mut a.inv).is_ok()
+            {
+                a.inv.equipped = Some("wooden_pickaxe".to_owned());
+                a.mainhand = Some(HandItemState { item: "wooden_pickaxe".to_owned(), count: 1 });
+                std::mem::drop(state);
+                if let Some(living) = entity.get_living_entity()
+                    && let Some(iref) = Item::from_registry_key("wooden_pickaxe")
+                {
+                    set_living_equipment_slot(living, EquipmentSlot::MAIN_HAND, ItemStack::new(1, iref));
+                }
+            }
+        }
+        InstinctChoice::HarvestCrops => {
+            let targets = find_nearby_blocks(&world, cur_pos, 10, 3, 4, is_crop_block);
+            if !targets.is_empty() {
+                let first = targets[0].0;
+                let tv = Vector3::new(f64::from(first.0.x) + 0.5, f64::from(first.0.y) + 0.5, f64::from(first.0.z) + 0.5);
+                let path = compute_path(&world, cur_pos, tv).into();
+                set_agent_task(
+                    tag,
+                    &agent_name,
+                    Some(AgentTask::GatherQueue {
+                        label: "farm".to_owned(),
+                        targets: targets.into(),
+                        ticks_waited: 0,
+                        collected: 0,
+                        replant_crops: true,
+                        path,
+                    }),
+                );
+            }
+        }
+        InstinctChoice::ChopTree => {
+            let targets = find_nearby_blocks(&world, cur_pos, 12, 7, 3, is_log_block);
+            if !targets.is_empty() {
+                let first = targets[0].0;
+                let tv = Vector3::new(f64::from(first.0.x) + 0.5, f64::from(first.0.y) + 0.5, f64::from(first.0.z) + 0.5);
+                let path = compute_path(&world, cur_pos, tv).into();
+                set_agent_task(
+                    tag,
+                    &agent_name,
+                    Some(AgentTask::GatherQueue {
+                        label: "chop_tree".to_owned(),
+                        targets: targets.into(),
+                        ticks_waited: 0,
+                        collected: 0,
+                        replant_crops: false,
+                        path,
+                    }),
+                );
+            }
+        }
+        InstinctChoice::MineStone => {
+            let targets = find_nearby_blocks(&world, cur_pos, 10, 4, 2, |b| {
+                b == "stone" || b == "coal_ore" || b == "iron_ore"
+            });
+            if !targets.is_empty() {
+                let first = targets[0].0;
+                let tv = Vector3::new(f64::from(first.0.x) + 0.5, f64::from(first.0.y) + 0.5, f64::from(first.0.z) + 0.5);
+                let path = compute_path(&world, cur_pos, tv).into();
+                set_agent_task(
+                    tag,
+                    &agent_name,
+                    Some(AgentTask::GatherQueue {
+                        label: "mine".to_owned(),
+                        targets: targets.into(),
+                        ticks_waited: 0,
+                        collected: 0,
+                        replant_crops: false,
+                        path,
+                    }),
+                );
+            }
+        }
+        InstinctChoice::GreetPlayer => {
+            let near = server.get_all_players().into_iter().find(|p| {
+                p.world().dimension.minecraft_name == world.dimension.minecraft_name
+                    && horizontal_dist_sq(cur_pos, p.living_entity.entity.pos.load()) <= 8.0 * 8.0
+            });
+            if let Some(p) = near {
+                let ppos = p.living_entity.entity.pos.load();
+                let (yaw, pitch) = compute_look_angles(cur_pos, Vector3::new(ppos.x, ppos.y + EYE_HEIGHT_APPROX, ppos.z));
+                broadcast_rotation(&world, base, yaw, pitch);
+                if let Some(mannequin) = entity.cast_any().downcast_ref::<MannequinEntity>() {
+                    let g = match tick % 3 {
+                        0 => "wave",
+                        1 => "nod",
+                        _ => "think",
+                    };
+                    apply_gesture_property(mannequin, g);
+                    if let Ok(mut state) = HOOK_STATE.lock()
+                        && let Some(a) = state.agents.get_mut(tag)
+                    {
+                        a.active_gesture = g.to_owned();
+                        a.last_social_tick = tick;
+                    }
+                }
+            }
+        }
+        InstinctChoice::Wander => {
+            let angle = ((tick.wrapping_mul(2654435761) >> 16) % 360) as f64 * std::f64::consts::PI / 180.0;
+            let dist = 2.5 + ((tick % 4) as f64);
+            let mut gx = cur_pos.x + angle.cos() * dist;
+            let mut gz = cur_pos.z + angle.sin() * dist;
+            // Stay gently tethered within 16m of home when wandering freely.
+            let dx_h = gx - home.x;
+            let dz_h = gz - home.z;
+            let d_home = (dx_h * dx_h + dz_h * dz_h).sqrt();
+            if d_home > 16.0 {
+                gx = home.x + dx_h * (12.0 / d_home);
+                gz = home.z + dz_h * (12.0 / d_home);
+            }
+            let goal = Vector3::new(gx, cur_pos.y, gz);
+            let path: VecDeque<GridPos> = compute_path(&world, cur_pos, goal).into();
+            if !path.is_empty() {
+                if let Some(m) = entity.cast_any().downcast_ref::<MannequinEntity>() {
+                    m.set_immovable(false);
+                }
+                base.set_has_no_gravity(false);
+                set_agent_task(
+                    tag,
+                    &agent_name,
+                    Some(AgentTask::MoveTo {
+                        goal,
+                        speed: 0.16, // relaxed natural stroll
+                        path,
+                    }),
+                );
+            }
+        }
+        InstinctChoice::Rest => {}
     }
 }
 
@@ -3876,5 +4220,38 @@ mod tests {
         let (dmg, name) = equipped_weapon_damage(&agent);
         assert_eq!(dmg, 7.0);
         assert_eq!(name, "diamond_sword");
+    }
+
+    #[test]
+    fn choose_instinct_prioritizes_survival_and_protects_spawn() {
+        // Low HP with food -> Eat first.
+        assert_eq!(
+            choose_instinct(0.5, false, false, 0, 0, 0, 0, 2, ToolTier::Hand, true, false, 0),
+            InstinctChoice::Eat
+        );
+        // No cooked food but raw meat + fuel -> Cook.
+        assert_eq!(
+            choose_instinct(1.0, true, true, 0, 0, 0, 0, 0, ToolTier::Hand, false, false, 0),
+            InstinctChoice::CookFood
+        );
+        // Missing pickaxe with planks + sticks -> Craft pickaxe.
+        assert_eq!(
+            choose_instinct(1.0, false, false, 0, 3, 2, 0, 4, ToolTier::Hand, false, false, 0),
+            InstinctChoice::CraftWoodenPickaxe
+        );
+        // Inside spawn plaza -> NEVER auto-chop or auto-mine.
+        assert_ne!(
+            choose_instinct(1.0, false, false, 0, 0, 0, 0, 0, ToolTier::Wood, false, false, 1),
+            InstinctChoice::ChopTree
+        );
+        assert_ne!(
+            choose_instinct(1.0, false, false, 0, 0, 0, 0, 0, ToolTier::Wood, false, false, 4),
+            InstinctChoice::MineStone
+        );
+        // Outside spawn with low wood -> ChopTree.
+        assert_eq!(
+            choose_instinct(1.0, false, false, 1, 0, 0, 0, 5, ToolTier::Wood, false, true, 2),
+            InstinctChoice::ChopTree
+        );
     }
 }
