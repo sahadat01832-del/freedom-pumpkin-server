@@ -70,12 +70,40 @@ pub fn push_positions(server: &std::sync::Arc<Server>) {
 
 const VOICE_AUTH_CHANNEL: &str = "freedomsmp:voice_auth";
 const VOICE_CODE_TTL_SECS: u64 = 300;
+const AUTO_PAIR_DEDUP_SECS: u64 = 15;
 
 fn now_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+#[must_use]
+pub fn is_official_launcher_brand(brand: &str) -> bool {
+    brand.trim().to_ascii_lowercase().starts_with("freedom-smp")
+}
+
+/// Checks whether a brand-triggered auto-pair should run right now (deduplicates
+/// clients that send `minecraft:brand` in both Configuration and Play phases).
+fn should_auto_pair_now(lower_name: &str, now: u64) -> bool {
+    use std::collections::HashMap;
+    use std::sync::{LazyLock, Mutex};
+    static RECENT: LazyLock<Mutex<HashMap<String, u64>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+    let Ok(mut map) = RECENT.lock() else {
+        return true;
+    };
+    if let Some(&prev) = map.get(lower_name)
+        && now.saturating_sub(prev) < AUTO_PAIR_DEDUP_SECS
+    {
+        return false;
+    }
+    if map.len() > 128 {
+        map.retain(|_, ts| now.saturating_sub(*ts) < AUTO_PAIR_DEDUP_SECS);
+    }
+    map.insert(lower_name.to_owned(), now);
+    true
 }
 
 /// Auto-pairs an official Freedom SMP Launcher player (Java brand `freedom-smp...`).
@@ -91,8 +119,11 @@ pub async fn auto_pair_official_launcher(
         return;
     }
     let now = now_secs();
-    let features = &crate::pocket::POCKET.features;
     let lower = name.to_ascii_lowercase();
+    if !should_auto_pair_now(&lower, now) {
+        return;
+    }
+    let features = &crate::pocket::POCKET.features;
 
     let existing = features.kv_get(&format!("p:{lower}:voice_code"));
     let existing_ts: u64 = features

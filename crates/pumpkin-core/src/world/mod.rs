@@ -5090,6 +5090,17 @@ impl World {
         }
         server.notify_update_if_op(player);
         crate::pocket::features::dispatch_player_join(server, player);
+        // Trigger voice auto-pair when `minecraft:brand` arrived during Configuration phase.
+        if let Some(java) = player.client.java()
+            && let Some(brand) = java.brand.load().as_deref()
+            && crate::pocket::voice::is_official_launcher_brand(brand)
+        {
+            let player_c = player.clone();
+            let server_c = server.clone();
+            server.spawn_task(async move {
+                crate::pocket::voice::auto_pair_official_launcher(&player_c, &server_c).await;
+            });
+        }
     }
 
     #[expect(clippy::too_many_lines)]

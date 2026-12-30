@@ -1675,7 +1675,8 @@ impl JavaClient {
                     use pumpkin_protocol::ser::NetworkReadSliceExt;
                     let mut brand_slice = payload.data;
                     if let Ok(brand) = brand_slice.get_str_bounded_borrowed(256) {
-                        let is_freedom_launcher = brand.starts_with("freedom-smp");
+                        let is_freedom_launcher =
+                            crate::pocket::voice::is_official_launcher_brand(brand);
                         self.brand.store(Arc::new(Some(brand.to_string())));
                         if is_freedom_launcher {
                             let player_c = player.clone();
