@@ -598,6 +598,118 @@ pub fn normalize_key(raw: &str) -> String {
     t.strip_prefix("minecraft:").unwrap_or(&t).to_owned()
 }
 
+#[must_use]
+pub fn is_log_block(name: &str) -> bool {
+    let n = normalize_key(name);
+    (n.ends_with("_log") || n.ends_with("_stem")) && !n.starts_with("stripped_")
+}
+
+#[must_use]
+pub fn is_ore_block(name: &str) -> bool {
+    let n = normalize_key(name);
+    n.ends_with("_ore") || n == "ancient_debris"
+}
+
+#[must_use]
+pub fn is_crop_block(name: &str) -> bool {
+    matches!(
+        normalize_key(name).as_str(),
+        "wheat" | "carrots" | "potatoes" | "beetroots" | "sugar_cane" | "pumpkin" | "melon"
+    )
+}
+
+#[must_use]
+pub fn is_station_block(name: &str) -> bool {
+    matches!(
+        normalize_key(name).as_str(),
+        "crafting_table" | "furnace" | "blast_furnace" | "smoker" | "chest" | "barrel"
+    )
+}
+
+#[must_use]
+pub fn crop_seed_for_block(name: &str) -> Option<&'static str> {
+    match normalize_key(name).as_str() {
+        "wheat" => Some("wheat_seeds"),
+        "carrots" => Some("carrot"),
+        "potatoes" => Some("potato"),
+        "beetroots" => Some("beetroot_seeds"),
+        _ => None,
+    }
+}
+
+#[must_use]
+pub fn smelt_recipe(input: &str) -> Option<(&'static str, &'static str)> {
+    let n = normalize_key(input);
+    match n.as_str() {
+        "raw_beef" | "beef" | "cooked_beef" => Some(("beef", "cooked_beef")),
+        "raw_porkchop" | "porkchop" | "cooked_porkchop" => Some(("porkchop", "cooked_porkchop")),
+        "raw_chicken" | "chicken" | "cooked_chicken" => Some(("chicken", "cooked_chicken")),
+        "raw_mutton" | "mutton" | "cooked_mutton" => Some(("mutton", "cooked_mutton")),
+        "raw_cod" | "cod" | "cooked_cod" => Some(("cod", "cooked_cod")),
+        "raw_salmon" | "salmon" | "cooked_salmon" => Some(("salmon", "cooked_salmon")),
+        "potato" | "baked_potato" => Some(("potato", "baked_potato")),
+        "raw_iron" | "iron_ingot" => Some(("raw_iron", "iron_ingot")),
+        "raw_gold" | "gold_ingot" => Some(("raw_gold", "gold_ingot")),
+        "raw_copper" | "copper_ingot" => Some(("raw_copper", "copper_ingot")),
+        "cobblestone" | "stone" => Some(("cobblestone", "stone")),
+        "sand" | "glass" => Some(("sand", "glass")),
+        "charcoal" => Some(("oak_log", "charcoal")),
+        x if is_log_block(x) => Some(("oak_log", "charcoal")),
+        _ => None,
+    }
+}
+
+/// Smelts/cooks up to `count` items from `inv`, consuming 1 fuel per up to 4 items.
+/// Fuel preference: `coal`, `charcoal`, any `*_planks`, any `*_log`.
+pub fn smelt_from_inventory(
+    raw_item: &str,
+    count: u32,
+    inv: &mut AgentInventory,
+) -> Result<(String, u32, String), String> {
+    let requested = normalize_key(raw_item);
+    let wanted = if requested.is_empty() { "raw_iron" } else { requested.as_str() };
+    let (default_in, output) =
+        smelt_recipe(wanted).ok_or_else(|| format!("cannot cook/smelt '{wanted}'"))?;
+    let actual_in = if is_log_block(wanted) && inv.count(wanted) > 0 {
+        wanted.to_owned()
+    } else if inv.count(default_in) > 0 {
+        default_in.to_owned()
+    } else if output == "charcoal" {
+        inv.items
+            .iter()
+            .find(|(k, v)| **v > 0 && is_log_block(k))
+            .map(|(k, _)| k.clone())
+            .ok_or_else(|| "need logs to make charcoal".to_owned())?
+    } else {
+        return Err(format!("missing {default_in}"));
+    };
+    let max_n = count.clamp(1, 16).min(inv.count(&actual_in));
+    if max_n == 0 {
+        return Err(format!("missing {actual_in}"));
+    }
+    let fuel_needed = max_n.div_ceil(4);
+    let fuel_key = ["coal", "charcoal"]
+        .into_iter()
+        .find(|k| inv.count(k) >= fuel_needed)
+        .map(str::to_owned)
+        .or_else(|| {
+            inv.items
+                .iter()
+                .find(|(k, v)| **v >= fuel_needed && (k.ends_with("_planks") || is_log_block(k)) && *k != &actual_in)
+                .map(|(k, _)| k.clone())
+        })
+        .ok_or_else(|| format!("need {fuel_needed} fuel (coal/charcoal/planks/log)"))?;
+    if !inv.remove(&actual_in, max_n) {
+        return Err(format!("missing {actual_in}"));
+    }
+    if !inv.remove(&fuel_key, fuel_needed) {
+        inv.add(&actual_in, max_n);
+        return Err(format!("missing fuel {fuel_key}"));
+    }
+    inv.add(output, max_n);
+    Ok((output.to_owned(), max_n, fuel_key))
+}
+
 // ---------------------------------------------------------------------------
 // Smart Prerequisite Tech-Tree Resolver (powered by pumpkin-data)
 // ---------------------------------------------------------------------------
@@ -1416,5 +1528,33 @@ mod tests {
         assert_eq!(steps.first().unwrap().y, 65);
         assert!(steps.iter().any(|s| s.block == "oak_door"));
         assert!(steps.iter().any(|s| s.block == "torch"));
+    }
+
+    #[test]
+    fn survival_helpers_classify_and_smelt_with_fuel() {
+        assert!(is_log_block("oak_log"));
+        assert!(is_log_block("minecraft:birch_log"));
+        assert!(!is_log_block("stripped_oak_log"));
+        assert!(is_ore_block("iron_ore"));
+        assert!(is_ore_block("deepslate_diamond_ore"));
+        assert!(is_crop_block("wheat"));
+        assert!(is_station_block("furnace"));
+        assert_eq!(crop_seed_for_block("wheat"), Some("wheat_seeds"));
+
+        let mut inv = AgentInventory::default();
+        inv.add("raw_iron", 3);
+        inv.add("coal", 1);
+        let (out, n, fuel) = smelt_from_inventory("raw_iron", 3, &mut inv).unwrap();
+        assert_eq!(out, "iron_ingot");
+        assert_eq!(n, 3);
+        assert_eq!(fuel, "coal");
+        assert_eq!(inv.count("iron_ingot"), 3);
+        assert_eq!(inv.count("raw_iron"), 0);
+        assert_eq!(inv.count("coal"), 0);
+
+        // Missing fuel fails cleanly without consuming input.
+        inv.add("beef", 2);
+        assert!(smelt_from_inventory("beef", 2, &mut inv).is_err());
+        assert_eq!(inv.count("beef"), 2);
     }
 }

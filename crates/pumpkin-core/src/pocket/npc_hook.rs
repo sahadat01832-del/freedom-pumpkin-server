@@ -53,9 +53,10 @@ use crate::pocket::POCKET;
 use crate::pocket::model3d::is_valid_model_id;
 use crate::pocket::npc_agent::{
     AgentInventory, BlueprintStep, DEFAULT_AI_AGENTS_PATH, DEFAULT_GUIDE_TAG, GridPos,
-    MAX_ASTAR_NODES, PrereqStep, ToolKind, ToolTier, canonical_drop_for_block, craft_from_inventory,
-    find_local_path, generate_blueprint_steps, item_tool_tier, load_agents_config, normalize_key,
-    resolve_mining_prerequisites,
+    MAX_ASTAR_NODES, PrereqStep, ToolKind, ToolTier, canonical_drop_for_block,
+    craft_from_inventory, crop_seed_for_block, find_local_path, generate_blueprint_steps,
+    is_crop_block, is_log_block, is_ore_block, is_station_block, item_tool_tier,
+    load_agents_config, normalize_key, resolve_mining_prerequisites, smelt_from_inventory,
 };
 use crate::server::Server;
 use crate::world::World;
@@ -204,6 +205,14 @@ enum AgentTask {
         ticks_waited: u64,
         path: VecDeque<GridPos>,
     },
+    GatherQueue {
+        label: String,
+        targets: VecDeque<(BlockPos, String)>,
+        ticks_waited: u64,
+        collected: u32,
+        replant_crops: bool,
+        path: VecDeque<GridPos>,
+    },
     PlaceBlock {
         pos: BlockPos,
         block_name: String,
@@ -292,6 +301,7 @@ impl AgentState {
             Some(AgentTask::Follow { .. }) => "follow",
             Some(AgentTask::Attack { .. }) => "attack",
             Some(AgentTask::MineBlock { .. }) => "mine_block",
+            Some(AgentTask::GatherQueue { .. }) => "gather",
             Some(AgentTask::PlaceBlock { .. }) => "place_block",
             Some(AgentTask::BuildBlueprint { .. }) => "build_blueprint",
         }
@@ -1252,6 +1262,100 @@ fn step_agent_task(server: &Arc<Server>, tag: &str, tick: u64) {
                         }
                     }
                     keep_task = false;
+                }
+            }
+        }
+        AgentTask::GatherQueue {
+            label,
+            targets,
+            ticks_waited,
+            collected,
+            replant_crops,
+            path,
+        } => {
+            let Some((pos, block_name)) = targets.front().cloned() else {
+                if *collected > 0
+                    && let Ok(state) = HOOK_STATE.lock()
+                    && let Some(a) = state.agents.get(tag)
+                {
+                    let name = a.name.clone();
+                    let msg = format!("Done {label} ({collected} blocks).");
+                    std::mem::drop(state);
+                    broadcast_agent_chat(server, &name, &msg);
+                }
+                return;
+            };
+            let target_vec = Vector3::new(
+                f64::from(pos.0.x) + 0.5,
+                f64::from(pos.0.y) + 0.5,
+                f64::from(pos.0.z) + 0.5,
+            );
+            let (yaw, pitch) = compute_look_angles(cur_pos, target_vec);
+            broadcast_rotation(&world, base, yaw, pitch);
+            if dist_sq(cur_pos, target_vec) > REACH_DIST_SQ {
+                if path.is_empty() {
+                    *path = compute_path(&world, cur_pos, target_vec).into();
+                }
+                advance_along_path(&world, entity.as_ref(), cur_pos, target_vec, 0.28, path);
+            } else {
+                *ticks_waited += 1;
+                if *ticks_waited == 1 || *ticks_waited % 5 == 0 {
+                    swing_hand(&world, base, false);
+                }
+                let required_ticks = HOOK_STATE
+                    .lock()
+                    .ok()
+                    .and_then(|s| s.agents.get(tag).map(|a| mine_ticks_required_for(&block_name, a)))
+                    .unwrap_or(MINE_COOLDOWN_TICKS);
+                if *ticks_waited >= required_ticks {
+                    targets.pop_front();
+                    *ticks_waited = 0;
+                    path.clear();
+                    let cur_block = world.get_block(&pos);
+                    if !cur_block.default_state.is_air() {
+                        let drop = canonical_drop_for_block(cur_block.name);
+                        world.break_block(&pos, None, BlockFlags::NOTIFY_ALL);
+                        let mut replanted = false;
+                        if *replant_crops
+                            && let Some(seed_item) = crop_seed_for_block(cur_block.name)
+                            && let Some(crop_block) = Block::from_registry_key(cur_block.name)
+                            && let Ok(mut state) = HOOK_STATE.lock()
+                            && let Some(a) = state.agents.get_mut(tag)
+                            && a.inv.remove(seed_item, 1)
+                        {
+                            std::mem::drop(state);
+                            world.set_block_state(&pos, crop_block.default_state.id, BlockFlags::NOTIFY_ALL);
+                            replanted = true;
+                        }
+                        let _ = replanted;
+                        *collected = collected.saturating_add(1);
+                        let tags = entity_tags(base);
+                        if let Ok(mut state) = HOOK_STATE.lock()
+                            && let Some(a) = state.agents.get_mut(tag)
+                        {
+                            a.inv.add(drop, 1);
+                            let name = a.name.clone();
+                            let hand = a.mainhand_name().to_owned();
+                            drop_lock_emit_contact(
+                                tag,
+                                &tags,
+                                &name,
+                                label,
+                                &block_name,
+                                &hand,
+                                "ok",
+                            );
+                        }
+                    }
+                    if targets.is_empty() {
+                        keep_task = false;
+                        if *collected > 0
+                            && let Ok(state) = HOOK_STATE.lock()
+                            && let Some(a) = state.agents.get(tag)
+                        {
+                            say_after = Some((a.name.clone(), format!("Done {label} ({collected} blocks).")));
+                        }
+                    }
                 }
             }
         }
@@ -2291,6 +2395,171 @@ fn handle_command(server: &Arc<Server>, cmd: &NpcCommand, peer: SocketAddr) -> N
                 NpcAck::err(cmd_name, Some(uuid_str), "invalid or missing pose")
             }
         }
+        "scan_nearby" => {
+            let from = base.pos.load();
+            let scan = scan_nearby_world(server, &world, from, 10, 4);
+            let mut ack = NpcAck::ok(cmd_name, Some(uuid_str));
+            ack.status = Some(scan);
+            ack
+        }
+        "chop_tree" => {
+            let from = base.pos.load();
+            let max_n = cmd.count.unwrap_or(6).clamp(1, 20) as usize;
+            let targets = find_nearby_blocks(&world, from, 12, 8, max_n, is_log_block);
+            if targets.is_empty() {
+                return NpcAck::err(cmd_name, Some(uuid_str), "no tree logs within 12 blocks");
+            }
+            let first = targets[0].0;
+            let target_vec = Vector3::new(f64::from(first.0.x) + 0.5, f64::from(first.0.y) + 0.5, f64::from(first.0.z) + 0.5);
+            let path = compute_path(&world, from, target_vec).into();
+            let found = targets.len();
+            set_agent_task(
+                &tag_key,
+                &agent_name,
+                Some(AgentTask::GatherQueue {
+                    label: "chop_tree".to_owned(),
+                    targets: targets.into(),
+                    ticks_waited: 0,
+                    collected: 0,
+                    replant_crops: false,
+                    path,
+                }),
+            );
+            let mut ack = NpcAck::ok(cmd_name, Some(uuid_str));
+            ack.status = Some(json!({"queued": found, "task": "chop_tree"}));
+            ack
+        }
+        "mine_nearest" => {
+            let from = base.pos.load();
+            let raw = normalize_key(cmd.block.as_deref().or(cmd.item.as_deref()).unwrap_or("stone"));
+            let max_n = cmd.count.unwrap_or(4).clamp(1, 16) as usize;
+            let targets = find_nearby_blocks(&world, from, 12, 5, max_n, |bname| {
+                match raw.as_str() {
+                    "wood" | "tree" | "log" | "logs" => is_log_block(bname),
+                    "ore" | "ores" => is_ore_block(bname),
+                    "crop" | "crops" => is_crop_block(bname),
+                    "stone" => bname == "stone" || bname == "cobblestone" || bname == "deepslate",
+                    wanted => bname == wanted || bname.ends_with(wanted),
+                }
+            });
+            if targets.is_empty() {
+                return NpcAck::err(cmd_name, Some(uuid_str), format!("no '{raw}' found within 12 blocks"));
+            }
+            let first_block = world.get_block(&targets[0].0);
+            let prereqs = HOOK_STATE
+                .lock()
+                .ok()
+                .map(|mut s| {
+                    let a = s
+                        .agents
+                        .entry(tag_key.clone())
+                        .or_insert_with(|| AgentState::new(agent_name.clone()));
+                    resolve_mining_prerequisites(first_block, &a.inv)
+                })
+                .unwrap_or_default();
+            if !prereqs.is_empty() {
+                let summary: Vec<String> = prereqs
+                    .iter()
+                    .take(3)
+                    .map(|p| match p {
+                        PrereqStep::GatherBlock { block, count } => format!("gather {count} {block}"),
+                        PrereqStep::SmeltItem { input, output, count } => format!("smelt {count} {input}->{output}"),
+                        PrereqStep::CraftItem { item, count } => format!("craft {count} {item}"),
+                    })
+                    .collect();
+                return NpcAck::err(
+                    cmd_name,
+                    Some(uuid_str),
+                    format!("need first: {}", summary.join(", ")),
+                );
+            }
+            let first = targets[0].0;
+            let target_vec = Vector3::new(f64::from(first.0.x) + 0.5, f64::from(first.0.y) + 0.5, f64::from(first.0.z) + 0.5);
+            let path = compute_path(&world, from, target_vec).into();
+            let found = targets.len();
+            set_agent_task(
+                &tag_key,
+                &agent_name,
+                Some(AgentTask::GatherQueue {
+                    label: format!("mine_{raw}"),
+                    targets: targets.into(),
+                    ticks_waited: 0,
+                    collected: 0,
+                    replant_crops: false,
+                    path,
+                }),
+            );
+            let mut ack = NpcAck::ok(cmd_name, Some(uuid_str));
+            ack.status = Some(json!({"queued": found, "block": raw}));
+            ack
+        }
+        "farm" => {
+            let from = base.pos.load();
+            let max_n = cmd.count.unwrap_or(8).clamp(1, 20) as usize;
+            let targets = find_nearby_blocks(&world, from, 10, 3, max_n, is_crop_block);
+            if targets.is_empty() {
+                return NpcAck::err(cmd_name, Some(uuid_str), "no crops within 10 blocks");
+            }
+            let first = targets[0].0;
+            let target_vec = Vector3::new(f64::from(first.0.x) + 0.5, f64::from(first.0.y) + 0.5, f64::from(first.0.z) + 0.5);
+            let path = compute_path(&world, from, target_vec).into();
+            let found = targets.len();
+            set_agent_task(
+                &tag_key,
+                &agent_name,
+                Some(AgentTask::GatherQueue {
+                    label: "farm".to_owned(),
+                    targets: targets.into(),
+                    ticks_waited: 0,
+                    collected: 0,
+                    replant_crops: true,
+                    path,
+                }),
+            );
+            let mut ack = NpcAck::ok(cmd_name, Some(uuid_str));
+            ack.status = Some(json!({"queued": found, "task": "farm"}));
+            ack
+        }
+        "cook_item" | "smelt_item" => {
+            let raw = cmd.item.as_deref().or(cmd.block.as_deref()).unwrap_or("raw_iron");
+            let count = cmd.count.unwrap_or(1).clamp(1, 16);
+            let res = HOOK_STATE.lock().ok().map(|mut s| {
+                let a = s
+                    .agents
+                    .entry(tag_key.clone())
+                    .or_insert_with(|| AgentState::new(agent_name.clone()));
+                smelt_from_inventory(raw, count, &mut a.inv)
+            });
+            match res {
+                Some(Ok((out, n, fuel))) => {
+                    let tags = entity_tags(base);
+                    let hand = HOOK_STATE
+                        .lock()
+                        .ok()
+                        .and_then(|s| s.agents.get(&tag_key).map(|a| a.mainhand_name().to_owned()))
+                        .unwrap_or_else(|| "bare_hand".to_owned());
+                    emit_event(&build_on_hand_contact_event(
+                        &tag_key,
+                        &tags,
+                        &agent_name,
+                        "cook",
+                        &out,
+                        &hand,
+                        "ok",
+                    ));
+                    broadcast_agent_chat(
+                        server,
+                        &agent_name,
+                        &format!("Cooked {n}x {out} using {fuel}."),
+                    );
+                    let mut ack = NpcAck::ok(cmd_name, Some(uuid_str));
+                    ack.status = Some(json!({"output": out, "count": n, "fuel": fuel}));
+                    ack
+                }
+                Some(Err(e)) => NpcAck::err(cmd_name, Some(uuid_str), e),
+                None => NpcAck::err(cmd_name, Some(uuid_str), "state locked"),
+            }
+        }
         "set_model_tag" => {
             let raw = cmd.model_tag.as_deref().or(cmd.model_id.as_deref()).unwrap_or("");
             if let Some(model_id) = normalize_model_tag(raw) {
@@ -2312,6 +2581,121 @@ fn handle_command(server: &Arc<Server>, cmd: &NpcCommand, peer: SocketAddr) -> N
         }
         _ => NpcAck::err(cmd_name, Some(uuid_str), "unknown cmd"),
     }
+}
+
+// ---------------------------------------------------------------------------
+// Bounded world scanner for survival actions (<= 0.5 ms, loaded chunks only)
+// ---------------------------------------------------------------------------
+
+fn find_nearby_blocks<F>(
+    world: &World,
+    from: Vector3<f64>,
+    radius_xz: i32,
+    radius_y: i32,
+    limit: usize,
+    predicate: F,
+) -> Vec<(BlockPos, String)>
+where
+    F: Fn(&str) -> bool,
+{
+    let bx = from.x.floor() as i32;
+    let by = from.y.floor() as i32;
+    let bz = from.z.floor() as i32;
+    let min_y = world.dimension.min_y;
+    let max_y = world.get_top_y();
+    let mut found: Vec<(i32, BlockPos, String)> = Vec::new();
+    for dy in -radius_y..=radius_y {
+        let y = by + dy;
+        if y < min_y || y >= max_y {
+            continue;
+        }
+        for dx in -radius_xz..=radius_xz {
+            for dz in -radius_xz..=radius_xz {
+                let p = BlockPos::new(bx + dx, y, bz + dz);
+                let Some(state_id) = world.get_block_state_id_if_loaded(&p) else {
+                    continue;
+                };
+                let b = pumpkin_data::Block::from_state_id(state_id);
+                if b.default_state.is_air() {
+                    continue;
+                }
+                if predicate(b.name) {
+                    let dsq = dx * dx + dy * dy + dz * dz;
+                    found.push((dsq, p, b.name.to_owned()));
+                }
+            }
+        }
+    }
+    found.sort_by_key(|(dsq, _, _)| *dsq);
+    found.truncate(limit);
+    found.into_iter().map(|(_, p, n)| (p, n)).collect()
+}
+
+fn scan_nearby_world(
+    server: &Arc<Server>,
+    world: &World,
+    from: Vector3<f64>,
+    radius_xz: i32,
+    radius_y: i32,
+) -> Value {
+    let bx = from.x.floor() as i32;
+    let by = from.y.floor() as i32;
+    let bz = from.z.floor() as i32;
+    let min_y = world.dimension.min_y;
+    let max_y = world.get_top_y();
+    let mut logs = Vec::new();
+    let mut ores = Vec::new();
+    let mut crops = Vec::new();
+    let mut stations = Vec::new();
+    for dy in -radius_y..=radius_y {
+        let y = by + dy;
+        if y < min_y || y >= max_y {
+            continue;
+        }
+        for dx in -radius_xz..=radius_xz {
+            for dz in -radius_xz..=radius_xz {
+                let p = BlockPos::new(bx + dx, y, bz + dz);
+                let Some(state_id) = world.get_block_state_id_if_loaded(&p) else {
+                    continue;
+                };
+                let b = pumpkin_data::Block::from_state_id(state_id);
+                if b.default_state.is_air() {
+                    continue;
+                }
+                if logs.len() < 8 && is_log_block(b.name) {
+                    logs.push(json!({"block": b.name, "x": p.0.x, "y": p.0.y, "z": p.0.z}));
+                } else if ores.len() < 8 && is_ore_block(b.name) {
+                    ores.push(json!({"block": b.name, "x": p.0.x, "y": p.0.y, "z": p.0.z}));
+                } else if crops.len() < 8 && is_crop_block(b.name) {
+                    crops.push(json!({"block": b.name, "x": p.0.x, "y": p.0.y, "z": p.0.z}));
+                } else if stations.len() < 8 && is_station_block(b.name) {
+                    stations.push(json!({"block": b.name, "x": p.0.x, "y": p.0.y, "z": p.0.z}));
+                }
+            }
+        }
+    }
+    let players: Vec<Value> = server
+        .get_all_players()
+        .into_iter()
+        .filter_map(|pl| {
+            let ppos = pl.living_entity.entity.pos.load();
+            let d = dist_sq(from, ppos).sqrt();
+            if d <= f64::from(radius_xz) * 2.0 {
+                Some(json!({"name": pl.gameprofile.name, "dist": (d * 10.0).round() / 10.0}))
+            } else {
+                None
+            }
+        })
+        .take(8)
+        .collect();
+    json!({
+        "pos": {"x": from.x, "y": from.y, "z": from.z},
+        "logs": logs,
+        "ores": ores,
+        "crops": crops,
+        "stations": stations,
+        "players": players,
+    })
 }
 
 // ---------------------------------------------------------------------------
