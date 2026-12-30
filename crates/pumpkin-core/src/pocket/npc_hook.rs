@@ -1592,17 +1592,25 @@ fn step_agent_task(server: &Arc<Server>, tag: &str, tick: u64) {
                 if *ticks_waited >= required_ticks {
                     let cur_block = world.get_block(pos);
                     if !cur_block.default_state.is_air() {
-                        let drop = canonical_drop_for_block(cur_block.name);
+                        let dropped_item = canonical_drop_for_block(cur_block.name);
                         world.break_block(pos, None, BlockFlags::NOTIFY_ALL);
                         let tags = entity_tags(base);
-                        if let Ok(mut state) = HOOK_STATE.lock()
-                            && let Some(a) = state.agents.get_mut(tag)
-                        {
-                            a.inv.add(drop, 1);
-                            let name = a.name.clone();
-                            let hand = a.mainhand_name().to_owned();
-                            drop_lock_emit_contact(tag, &tags, &name, "mine_block", block_name, &hand, "ok");
-                            say_after = Some((name, format!("Mined {block_name} (+1 {drop}).")));
+                        let mined_contact = HOOK_STATE.lock().ok().and_then(|mut state| {
+                            let a = state.agents.get_mut(tag)?;
+                            a.inv.add(dropped_item, 1);
+                            Some((a.name.clone(), a.mainhand_name().to_owned()))
+                        });
+                        if let Some((name, hand)) = mined_contact {
+                            emit_event(&build_on_hand_contact_event(
+                                tag,
+                                &tags,
+                                &name,
+                                "mine_block",
+                                block_name,
+                                &hand,
+                                "ok",
+                            ));
+                            say_after = Some((name, format!("Mined {block_name} (+1 {dropped_item}).")));
                         }
                     }
                     keep_task = false;
@@ -1657,7 +1665,7 @@ fn step_agent_task(server: &Arc<Server>, tag: &str, tick: u64) {
                     path.clear();
                     let cur_block = world.get_block(&pos);
                     if !cur_block.default_state.is_air() {
-                        let drop = canonical_drop_for_block(cur_block.name);
+                        let dropped_item = canonical_drop_for_block(cur_block.name);
                         world.break_block(&pos, None, BlockFlags::NOTIFY_ALL);
                         let mut replanted = false;
                         if *replant_crops
@@ -1667,20 +1675,20 @@ fn step_agent_task(server: &Arc<Server>, tag: &str, tick: u64) {
                             && let Some(a) = state.agents.get_mut(tag)
                             && a.inv.remove(seed_item, 1)
                         {
-                            std::mem::drop(state);
+                            drop(state);
                             world.set_block_state(&pos, crop_block.default_state.id, BlockFlags::NOTIFY_ALL);
                             replanted = true;
                         }
                         let _ = replanted;
                         *collected = collected.saturating_add(1);
                         let tags = entity_tags(base);
-                        if let Ok(mut state) = HOOK_STATE.lock()
-                            && let Some(a) = state.agents.get_mut(tag)
-                        {
-                            a.inv.add(drop, 1);
-                            let name = a.name.clone();
-                            let hand = a.mainhand_name().to_owned();
-                            drop_lock_emit_contact(
+                        let gathered_contact = HOOK_STATE.lock().ok().and_then(|mut state| {
+                            let a = state.agents.get_mut(tag)?;
+                            a.inv.add(dropped_item, 1);
+                            Some((a.name.clone(), a.mainhand_name().to_owned()))
+                        });
+                        if let Some((name, hand)) = gathered_contact {
+                            emit_event(&build_on_hand_contact_event(
                                 tag,
                                 &tags,
                                 &name,
@@ -1688,7 +1696,7 @@ fn step_agent_task(server: &Arc<Server>, tag: &str, tick: u64) {
                                 &block_name,
                                 &hand,
                                 "ok",
-                            );
+                            ));
                         }
                     }
                     if targets.is_empty() {
@@ -3183,26 +3191,6 @@ fn entity_tags(base: &crate::entity::Entity) -> Vec<String> {
         .lock()
         .map(|s| s.iter().cloned().collect())
         .unwrap_or_default()
-}
-
-fn drop_lock_emit_contact(
-    tag: &str,
-    tags: &[String],
-    name: &str,
-    kind: &str,
-    target_or_block: &str,
-    hand_item: &str,
-    result: &str,
-) {
-    emit_event(&build_on_hand_contact_event(
-        tag,
-        tags,
-        name,
-        kind,
-        target_or_block,
-        hand_item,
-        result,
-    ));
 }
 
 fn normalize_gesture(raw: &str) -> Option<&'static str> {
