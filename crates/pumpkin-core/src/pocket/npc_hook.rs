@@ -700,6 +700,40 @@ pub fn on_entity_hurt(
 }
 
 /// Emits `ON_PLAYER_INTERACT` when a player right-clicks an active AI mannequin (Java or Bedrock).
+/// Emits `ON_PORTAL_ARRIVE` when a player steps through the Sky Spawn portal so
+/// the AI NPC greets them in real Gemini Live voice + wave gesture (instead of
+/// static hardcoded chat text). Returns `true` when an active AI subscriber got it.
+pub fn on_portal_arrive(
+    player_name: &str,
+    first_visit: bool,
+    x: f64,
+    y: f64,
+    z: f64,
+) -> bool {
+    if !HAS_SUBSCRIBER.load(Ordering::Relaxed) {
+        return false;
+    }
+    let cfg = load_agents_config(Path::new(DEFAULT_AI_AGENTS_PATH));
+    let active = cfg.active_agents();
+    let Some(agent) = active.first() else {
+        return false;
+    };
+    let tag = agent.effective_tag().to_owned();
+    let ev = serde_json::json!({
+        "event": "ON_PORTAL_ARRIVE",
+        "type": "ON_PORTAL_ARRIVE",
+        "tag": tag,
+        "name": agent.name,
+        "player": player_name,
+        "first_visit": first_visit,
+        "x": x,
+        "y": y,
+        "z": z,
+    });
+    emit_event(&ev);
+    true
+}
+
 pub fn on_player_interact(
     _server: &Arc<Server>,
     player: &Arc<Player>,

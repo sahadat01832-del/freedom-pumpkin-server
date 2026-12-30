@@ -417,26 +417,37 @@ impl SkyPortalManager {
                     }
                 };
                 player.send_title_animation(10, 60, 15);
+                let ai_greeted = super::npc_hook::on_portal_arrive(
+                    &player.gameprofile.name,
+                    is_first,
+                    burst_pos.x,
+                    burst_pos.y,
+                    burst_pos.z,
+                );
                 if is_first {
                     player.show_title(&TextComponent::text(cfg.npc.first_title.clone()), &TitleMode::Title);
                     player.show_title(
                         &TextComponent::text(cfg.npc.first_subtitle.clone()),
                         &TitleMode::SubTitle,
                     );
-                    player.send_system_message(&TextComponent::text(format!(
-                        "{} §7» §fWelcome, §e{}§f! Your survival adventure starts here. Step past the §a{} block§f safe zone to build, mine & PvP!",
-                        cfg.npc.name, player.gameprofile.name, cfg.exit_safezone_radius
-                    )));
+                    if !ai_greeted {
+                        player.send_system_message(&TextComponent::text(format!(
+                            "{} §7» §fWelcome, §e{}§f! Your survival adventure starts here. Step past the §a{} block§f safe zone to build, mine & PvP!",
+                            cfg.npc.name, player.gameprofile.name, cfg.exit_safezone_radius
+                        )));
+                    }
                 } else {
                     player.show_title(&TextComponent::text(cfg.npc.return_title.clone()), &TitleMode::Title);
                     player.show_title(
                         &TextComponent::text(cfg.npc.return_subtitle.clone()),
                         &TitleMode::SubTitle,
                     );
-                    player.send_system_message(&TextComponent::text(format!(
-                        "{} §7» §fWelcome back, §b{}§f! Good luck out in Survival.",
-                        cfg.npc.name, player.gameprofile.name
-                    )));
+                    if !ai_greeted {
+                        player.send_system_message(&TextComponent::text(format!(
+                            "{} §7» §fWelcome back, §b{}§f! Good luck out in Survival.",
+                            cfg.npc.name, player.gameprofile.name
+                        )));
+                    }
                 }
                 player.show_title(
                     &TextComponent::text(format!(
