@@ -234,9 +234,9 @@ impl PvpArenaManager {
                 x: 14.5,
                 y: 67.0,
                 z: 38.5,
-                rx: 2.0,
-                ry: 3.0,
-                rz: 2.8,
+                rx: 2.5,
+                ry: 3.5,
+                rz: 3.2,
                 arrival_x: SPAWN_RETURN.x,
                 arrival_y: SPAWN_RETURN.y,
                 arrival_z: SPAWN_RETURN.z,
@@ -246,9 +246,9 @@ impl PvpArenaManager {
                 x: 21.5,
                 y: 179.0,
                 z: 0.5,
-                rx: 2.0,
-                ry: 3.0,
-                rz: 2.8,
+                rx: 2.5,
+                ry: 3.5,
+                rz: 3.2,
                 arrival_x: 15.5,
                 arrival_y: 177.0,
                 arrival_z: 0.5,
@@ -258,9 +258,9 @@ impl PvpArenaManager {
                 x: 220.5,
                 y: 183.0,
                 z: -42.0,
-                rx: 3.0,
-                ry: 3.5,
-                rz: 2.0,
+                rx: 3.5,
+                ry: 4.0,
+                rz: 2.5,
                 arrival_x: ARENA_ARRIVAL.x,
                 arrival_y: ARENA_ARRIVAL.y,
                 arrival_z: ARENA_ARRIVAL.z,
@@ -518,6 +518,14 @@ impl PvpArenaManager {
     }
 
     fn clear_player_inventory(player: &Player) {
+        player.on_handled_screen_closed();
+        if let Ok(mut handler) = player.player_screen_handler.lock() {
+            let behaviour = handler.get_behaviour_mut();
+            *behaviour
+                .cursor_stack
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = ItemStack::EMPTY.clone();
+        }
         {
             let mut main_inv = player
                 .inventory
@@ -826,6 +834,23 @@ impl PvpArenaManager {
                     );
                 }
             } else {
+                // Auto-enroll anyone who entered the arena via /tp, /tpa, /home, or flying
+                // so nobody can bring Survival gear in or smuggle PvP Shulker loot out!
+                if Self::is_pos_in_arena(pos) {
+                    if self.save_survival_and_clear(player) {
+                        self.record_cooldown(pid, now);
+                        player.set_health(20.0);
+                        player.hunger_manager.level.store(20);
+                        player.send_system_message(&TextComponent::text(
+                            "§6§l[PvP Arena] §aEntered PvP Zone — your Survival inventory is safely saved & cleared! Leave via the North Gate or §b/leavepvp §ato get your items back.",
+                        ));
+                        info!(
+                            "[PvP] Auto-enrolled {} into PvP Arena (entered via teleport/flight)",
+                            player.gameprofile.name
+                        );
+                    }
+                    continue;
+                }
                 if self.is_on_cooldown(pid, now) {
                     continue;
                 }
