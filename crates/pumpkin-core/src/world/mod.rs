@@ -5799,7 +5799,21 @@ impl World {
         if let Some(ref s) = server {
             spawn_loc_event = s.plugin_manager.fire(s, spawn_loc_event).await;
         }
-        let position = spawn_loc_event.spawn_pos;
+        let mut position = spawn_loc_event.spawn_pos;
+        let mut yaw = yaw;
+        let mut pitch = pitch;
+        let mut respawn_dimension = respawn_dimension;
+        let mut pvp_respawned = false;
+        if let Some((arena_pos, arena_yaw)) = crate::pocket::POCKET
+            .pvp_arena
+            .take_pending_arena_respawn(player.gameprofile.id)
+        {
+            position = arena_pos;
+            yaw = arena_yaw;
+            pitch = 0.0;
+            respawn_dimension = self.dimension.clone();
+            pvp_respawned = true;
+        }
 
         // Candidate destination world for a cross-dimension respawn.
         let candidate_world = if respawn_dimension == self.dimension {

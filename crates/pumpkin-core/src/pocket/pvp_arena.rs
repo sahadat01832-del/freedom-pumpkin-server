@@ -185,6 +185,7 @@ pub struct PvpArenaManager {
     in_pvp: Mutex<HashSet<Uuid>>,
     cooldowns: Mutex<HashMap<Uuid, Instant>>,
     regen: Mutex<RegenState>,
+    pending_arena_respawn: Mutex<HashSet<Uuid>>,
     tick_counter: AtomicU64,
     ground_portal: PortalBox,
     sky_portal: PortalBox,
@@ -229,6 +230,7 @@ impl PvpArenaManager {
                 force_immediate: false,
                 sound_counter: 0,
             }),
+            pending_arena_respawn: Mutex::new(HashSet::new()),
             tick_counter: AtomicU64::new(0),
             ground_portal: PortalBox {
                 x: 14.5,
@@ -739,18 +741,37 @@ impl PvpArenaManager {
         if !self.is_in_pvp(player.gameprofile.id) {
             return false;
         }
-        self.record_cooldown(player.gameprofile.id, Instant::now());
+        let uuid = player.gameprofile.id;
+        self.pending_arena_respawn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(uuid);
+        self.record_cooldown(uuid, Instant::now() + Duration::from_secs(6));
         let restored = self.clear_pvp_and_restore_survival(player);
         if restored {
             player.send_system_message(&TextComponent::text(
-                "§6§l[PvP Arena] §eYou died in PvP! PvP loot cleared & your Survival inventory is restored.",
+                "§6§l[PvP Arena] §eYou died in PvP! Auto-respawning back in the PvP Arena...",
             ));
             info!(
-                "[PvP] {} died in PvP — cleared PvP loot & restored Survival inventory",
+                "[PvP] {} died in PvP — queued auto-respawn into PvP Arena & restored Survival inventory",
                 player.gameprofile.name
             );
         }
         true
+    }
+
+    pub fn take_pending_arena_respawn(&self, uuid: Uuid) -> Option<(Vector3<f64>, f32)> {
+        let removed = self
+            .pending_arena_respawn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&uuid);
+        if removed {
+            self.record_cooldown(uuid, Instant::now() + Duration::from_secs(5));
+            Some((ARENA_ARRIVAL, ARENA_ARRIVAL_YAW))
+        } else {
+            None
+        }
     }
 
     pub fn on_player_leave(&self, player: &Arc<Player>) {
