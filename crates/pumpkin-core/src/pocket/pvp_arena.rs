@@ -326,10 +326,11 @@ impl PvpArenaManager {
 
     /// Triggers an immediate animated wave repair of all modified arena blocks.
     pub fn trigger_regen_now(&self, world: &Arc<World>) -> usize {
-        let mut st = self
+        let mut st_guard = self
             .regen
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let st = &mut *st_guard;
         let Some(ref snap) = st.snapshot else {
             return 0;
         };
@@ -355,14 +356,14 @@ impl PvpArenaManager {
     }
 
     fn tick_animated_regen(&self, world: &Arc<World>, arena_has_players: bool) {
-        let mut st = self
+        let mut st_guard = self
             .regen
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
 
         // Auto-capture snapshot once if missing and arena chunks are loaded
-        if st.snapshot.is_none() {
-            drop(st);
+        if st_guard.snapshot.is_none() {
+            drop(st_guard);
             let center_loaded = world
                 .get_block_state_id_if_loaded(&BlockPos::new(220, 178, 0))
                 .is_some_and(|id| id != BlockStateId::AIR);
@@ -371,6 +372,7 @@ impl PvpArenaManager {
             }
             return;
         }
+        let st = &mut *st_guard;
 
         // Skip scanning if nobody is near the arena and nothing is dirty
         if !arena_has_players && st.dirty.is_empty() {
@@ -442,7 +444,7 @@ impl PvpArenaManager {
         }
         st.sound_counter = st.sound_counter.wrapping_add(1);
         let play_sound = st.sound_counter % 3 == 0;
-        drop(st);
+        drop(st_guard);
 
         // 3. Apply block-by-block with magic particle pop + soft chime
         let flags = BlockFlags::NOTIFY_LISTENERS
