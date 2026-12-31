@@ -151,6 +151,14 @@ impl CommandExecutor for SetHomeExecutor {
             return Ok(0);
         };
         let pos = player.living_entity.entity.pos.load();
+        if POCKET.pvp_arena.is_in_pvp(player.gameprofile.id)
+            || crate::pocket::pvp_arena::PvpArenaManager::is_pos_in_arena(pos)
+        {
+            player.send_system_message(&TextComponent::text(
+                "§c[PvP] You cannot use /sethome inside the PvP Arena!",
+            ));
+            return Ok(0);
+        }
         let yaw = player.living_entity.entity.yaw.load();
         let pitch = player.living_entity.entity.pitch.load();
         POCKET.smp.set_home(
@@ -275,6 +283,14 @@ impl CommandExecutor for ClaimExecutor {
             return Ok(0);
         };
         let pos = player.living_entity.entity.pos.load();
+        if POCKET.pvp_arena.is_in_pvp(player.gameprofile.id)
+            || crate::pocket::pvp_arena::PvpArenaManager::is_pos_in_arena(pos)
+        {
+            player.send_system_message(&TextComponent::text(
+                "§c[PvP] You cannot claim land inside the PvP Arena!",
+            ));
+            return Ok(0);
+        }
         match POCKET.smp.claim(
             &player.gameprofile.name,
             pos.x as i32,

@@ -122,6 +122,16 @@ impl BlockBehaviour for EnderChestBlock {
         &self,
         args: GetScreenHandlerFactoryArgs<'_>,
     ) -> Option<Box<dyn ScreenHandlerFactory>> {
+        if crate::pocket::POCKET
+            .pvp_arena
+            .is_in_pvp(args.player.gameprofile.id)
+            || crate::pocket::pvp_arena::PvpArenaManager::is_pos_in_arena(args.player.position())
+        {
+            args.player.send_system_message(&pumpkin_util::text::TextComponent::text(
+                "§c[PvP] Ender Chests are disabled in PvP Arena!",
+            ));
+            return None;
+        }
         if is_chest_blocked(args.world, args.position) {
             return None;
         }
