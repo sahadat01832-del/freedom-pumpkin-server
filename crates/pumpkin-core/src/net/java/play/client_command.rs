@@ -12,8 +12,10 @@ impl JavaClient {
                 if player.finish_end_credits() {
                     return;
                 }
-                // Perform respawn
-                if player.living_entity.health.load() > 0.0 {
+                // Perform respawn (check `dead` too so a desynced health > 0 never traps a player on Death Screen)
+                if !player.living_entity.dead.load(Ordering::Relaxed)
+                    && player.living_entity.health.load() > 0.0
+                {
                     return;
                 }
                 let player_c = player.clone();

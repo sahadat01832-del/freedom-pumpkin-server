@@ -53,7 +53,7 @@ const SNAP_DY: usize = 46; // 161..=206
 const SNAP_DZ: usize = 95; // -47..=47
 
 // Animated block regeneration tuning (lightweight for armv7 A6+)
-const SCAN_BATCH_PER_TICK: usize = 2048;
+const SCAN_BATCH_PER_TICK: usize = 512;
 const RESTORE_DELAY_SECS: u64 = 8;
 const RESTORE_BLOCKS_PER_WAVE: usize = 3;
 
@@ -62,8 +62,8 @@ const ARENA_ARRIVAL: Vector3<f64> = Vector3::new(220.5, 181.0, -38.0);
 const ARENA_ARRIVAL_YAW: f32 = 0.0;
 
 // Safe return spot at Ground Spawn Courtyard (in front of Chisa)
-const SPAWN_RETURN: Vector3<f64> = Vector3::new(6.5, 65.0, 41.5);
-const SPAWN_RETURN_YAW: f32 = 90.0;
+pub const SPAWN_RETURN: Vector3<f64> = Vector3::new(6.5, 65.0, 41.5);
+pub const SPAWN_RETURN_YAW: f32 = 90.0;
 
 // Coordinates of the 6 Crazy-Loot Shulker Boxes (never clobber if still present)
 const SHULKER_POSITIONS: [(i32, i32, i32); 6] = [
@@ -516,14 +516,25 @@ impl PvpArenaManager {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(&uuid)
-            .is_some_and(|t| now.duration_since(*t) < Duration::from_secs(COOLDOWN_SECS))
+            .is_some_and(|until| now < *until)
     }
 
     fn record_cooldown(&self, uuid: Uuid, now: Instant) {
+        self.record_cooldown_for(uuid, now, Duration::from_secs(COOLDOWN_SECS));
+    }
+
+    fn record_cooldown_for(&self, uuid: Uuid, now: Instant, duration: Duration) {
         self.cooldowns
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(uuid, now);
+            .insert(uuid, now + duration);
+    }
+
+    fn has_pending_respawn(&self, uuid: Uuid) -> bool {
+        self.pending_arena_respawn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(&uuid)
     }
 
     fn clear_player_inventory(player: &Player) {
@@ -654,6 +665,12 @@ impl PvpArenaManager {
     }
 
     pub fn enter_arena(&self, player: &Arc<Player>, world: &Arc<World>) {
+        if !player.living_entity.is_alive() {
+            player.send_system_message(&TextComponent::text(
+                "§c[PvP] Please respawn first before entering the PvP Arena.",
+            ));
+            return;
+        }
         let uuid = player.gameprofile.id;
         self.record_cooldown(uuid, Instant::now());
         if !self.save_survival_and_clear(player) {
@@ -705,7 +722,16 @@ impl PvpArenaManager {
         teleport_to_spawn: bool,
         reason: &str,
     ) {
+        if !player.living_entity.is_alive() {
+            // Never revive/teleport a dead player (setting health > 0 while dead
+            // permanently traps Java clients on the Respawn / Title screen).
+            return;
+        }
         let uuid = player.gameprofile.id;
+        self.pending_arena_respawn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&uuid);
         self.record_cooldown(uuid, Instant::now());
         let restored = self.clear_pvp_and_restore_survival(player);
         if teleport_to_spawn && let Some(w) = world {
@@ -725,8 +751,10 @@ impl PvpArenaManager {
             );
         }
         if restored {
-            player.set_health(20.0);
-            player.hunger_manager.level.store(20);
+            if player.living_entity.is_alive() {
+                player.set_health(20.0);
+                player.hunger_manager.level.store(20);
+            }
             player.send_system_message(&TextComponent::text(format!(
                 "§6§l[PvP Arena] §aPvP items cleared & your Survival inventory has been restored! §7({reason})"
             )));
@@ -738,44 +766,88 @@ impl PvpArenaManager {
     }
 
     pub fn on_player_death(&self, player: &Player) -> bool {
-        if !self.is_in_pvp(player.gameprofile.id) {
+        let uuid = player.gameprofile.id;
+        if !self.is_in_pvp(uuid) {
             return false;
         }
-        let uuid = player.gameprofile.id;
         self.pending_arena_respawn
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(uuid);
-        self.record_cooldown(uuid, Instant::now() + Duration::from_secs(6));
-        let restored = self.clear_pvp_and_restore_survival(player);
-        if restored {
-            player.send_system_message(&TextComponent::text(
-                "§6§l[PvP Arena] §eYou died in PvP! Auto-respawning back in the PvP Arena...",
-            ));
-            info!(
-                "[PvP] {} died in PvP — queued auto-respawn into PvP Arena & restored Survival inventory",
-                player.gameprofile.name
-            );
-        }
+        self.record_cooldown_for(uuid, Instant::now(), Duration::from_secs(8));
+        // Clear ONLY the PvP gear now so nothing drops or dupes. Keep
+        // `pvp_saved_inv/<uuid>.dat` untouched on disk until the player either
+        // exits the arena normally or disconnects — otherwise `respawn_player`'s
+        // `!keep_inventory` wipe would destroy their restored Survival items.
+        Self::clear_player_inventory(player);
+        Self::sync_player_inventory(player);
+        player.send_system_message(&TextComponent::text(
+            "§6§l[PvP Arena] §eYou died in PvP! Click §aRespawn §eto jump back in (your Survival gear stays safe in storage).",
+        ));
+        info!(
+            "[PvP] {} died in PvP — cleared PvP loot & queued arena respawn (Survival inventory kept safe)",
+            player.gameprofile.name
+        );
         true
     }
 
-    pub fn take_pending_arena_respawn(&self, uuid: Uuid) -> Option<(Vector3<f64>, f32)> {
-        let removed = self
-            .pending_arena_respawn
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&uuid);
-        if removed {
-            self.record_cooldown(uuid, Instant::now() + Duration::from_secs(5));
+    /// Peeks the queued PvP Arena respawn spot without consuming it yet so
+    /// a failed chunk check never drops the player's respawn target.
+    #[must_use]
+    pub fn peek_pending_arena_respawn(&self, uuid: Uuid) -> Option<(Vector3<f64>, f32)> {
+        if self.has_pending_respawn(uuid) {
             Some((ARENA_ARRIVAL, ARENA_ARRIVAL_YAW))
         } else {
             None
         }
     }
 
+    /// Finalizes PvP state right AFTER `respawn_player`'s `!keep_inventory`
+    /// clear runs so restored Survival gear can never be wiped.
+    pub fn finish_player_respawn(&self, player: &Player, respawned_in_arena: bool) {
+        let uuid = player.gameprofile.id;
+        let had_pending = self
+            .pending_arena_respawn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&uuid);
+        if respawned_in_arena && (had_pending || self.is_in_pvp(uuid)) {
+            self.record_cooldown_for(uuid, Instant::now(), Duration::from_secs(4));
+            Self::clear_player_inventory(player);
+            Self::sync_player_inventory(player);
+            player.send_system_message(&TextComponent::text(
+                "§6§l[PvP Arena] §aRespawned! Grab loot from the 6 Shulkers, or exit North Gate / §b/leavepvp §ato get your Survival gear back.",
+            ));
+            info!(
+                "[PvP] {} respawned cleanly in Floating Sky PvP Arena (Survival inventory still saved)",
+                player.gameprofile.name
+            );
+        } else if self.is_in_pvp(uuid) || had_pending {
+            // Fallback (e.g., arena chunk unavailable): restore Survival gear
+            // AFTER `inventory.clear()` so nothing is lost.
+            if self.clear_pvp_and_restore_survival(player) {
+                player.send_system_message(&TextComponent::text(
+                    "§6§l[PvP Arena] §aReturned to Spawn — your Survival inventory has been restored!",
+                ));
+                info!(
+                    "[PvP] {} respawned at Spawn fallback — restored Survival inventory",
+                    player.gameprofile.name
+                );
+            }
+        }
+    }
+
     pub fn on_player_leave(&self, player: &Arc<Player>) {
-        if !self.is_in_pvp(player.gameprofile.id) {
+        let uuid = player.gameprofile.id;
+        self.pending_arena_respawn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&uuid);
+        self.cooldowns
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&uuid);
+        if !self.is_in_pvp(uuid) {
             return;
         }
         if self.clear_pvp_and_restore_survival(player) {
@@ -788,11 +860,11 @@ impl PvpArenaManager {
     }
 
     /// Ticked every server tick:
-    /// - Every 2 ticks (100ms): runs animated block-by-block regeneration
+    /// - Every 4 ticks (200ms): runs lightweight animated block-by-block regeneration
     /// - Every 5 ticks (250ms): runs portal AABB & arena exit checks
     pub fn tick(&self, server: &Arc<Server>) {
         let tick = self.tick_counter.fetch_add(1, Ordering::Relaxed);
-        let run_regen = tick % 2 == 0;
+        let run_regen = tick % 4 == 0;
         let run_portals = tick % 5 == 0;
         if !run_regen && !run_portals {
             return;
@@ -825,6 +897,11 @@ impl PvpArenaManager {
                 continue;
             }
             for player in world.players.load().iter() {
+                if !player.living_entity.is_alive()
+                    || self.has_pending_respawn(player.gameprofile.id)
+                {
+                    continue;
+                }
                 if self.is_in_pvp(player.gameprofile.id) {
                     self.exit_arena(player, None, false, "left arena dimension");
                 }
@@ -836,10 +913,10 @@ impl PvpArenaManager {
         }
 
         for player in players.iter() {
-            if !player.living_entity.is_alive() {
+            let pid = player.gameprofile.id;
+            if !player.living_entity.is_alive() || self.has_pending_respawn(pid) {
                 continue;
             }
-            let pid = player.gameprofile.id;
             let pos = player.living_entity.entity.pos.load();
             let in_pvp = self.is_in_pvp(pid);
 
@@ -891,5 +968,111 @@ impl PvpArenaManager {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_manager(dir: &std::path::Path) -> PvpArenaManager {
+        let _ = fs::create_dir_all(dir);
+        PvpArenaManager {
+            saved_dir: dir.to_path_buf(),
+            snapshot_path: dir.join("snap.bin"),
+            in_pvp: Mutex::new(HashSet::new()),
+            cooldowns: Mutex::new(HashMap::new()),
+            regen: Mutex::new(RegenState {
+                snapshot: None,
+                scan_cursor: 0,
+                dirty: HashMap::new(),
+                force_immediate: false,
+                sound_counter: 0,
+            }),
+            pending_arena_respawn: Mutex::new(HashSet::new()),
+            tick_counter: AtomicU64::new(0),
+            ground_portal: PortalBox {
+                x: 14.5,
+                y: 67.0,
+                z: 38.5,
+                rx: 2.5,
+                ry: 3.5,
+                rz: 3.2,
+                arrival_x: SPAWN_RETURN.x,
+                arrival_y: SPAWN_RETURN.y,
+                arrival_z: SPAWN_RETURN.z,
+                arrival_yaw: SPAWN_RETURN_YAW,
+            },
+            sky_portal: PortalBox {
+                x: 21.5,
+                y: 179.0,
+                z: 0.5,
+                rx: 2.5,
+                ry: 3.5,
+                rz: 3.2,
+                arrival_x: 15.5,
+                arrival_y: 177.0,
+                arrival_z: 0.5,
+                arrival_yaw: 90.0,
+            },
+            return_portal: PortalBox {
+                x: 220.5,
+                y: 183.0,
+                z: -42.0,
+                rx: 3.5,
+                ry: 4.0,
+                rz: 2.5,
+                arrival_x: ARENA_ARRIVAL.x,
+                arrival_y: ARENA_ARRIVAL.y,
+                arrival_z: ARENA_ARRIVAL.z,
+                arrival_yaw: ARENA_ARRIVAL_YAW,
+            },
+        }
+    }
+
+    #[test]
+    fn arena_arrival_does_not_overlap_return_portal() {
+        let mgr = test_manager(&std::env::temp_dir().join("fpvp_test_portal_gap"));
+        assert!(PvpArenaManager::is_pos_in_arena(ARENA_ARRIVAL));
+        assert!(
+            !mgr.return_portal.contains(ARENA_ARRIVAL),
+            "ARENA_ARRIVAL must stay outside return_portal hitbox"
+        );
+        assert!(
+            !mgr.ground_portal.contains(SPAWN_RETURN),
+            "SPAWN_RETURN must stay outside ground_portal hitbox"
+        );
+    }
+
+    #[test]
+    fn peek_pending_respawn_keeps_entry_until_finalized() {
+        let dir = std::env::temp_dir().join(format!("fpvp_test_pending_{}", Uuid::new_v4()));
+        let mgr = test_manager(&dir);
+        let pid = Uuid::new_v4();
+        assert!(mgr.peek_pending_arena_respawn(pid).is_none());
+        mgr.pending_arena_respawn.lock().unwrap().insert(pid);
+        assert!(mgr.has_pending_respawn(pid));
+        assert_eq!(
+            mgr.peek_pending_arena_respawn(pid),
+            Some((ARENA_ARRIVAL, ARENA_ARRIVAL_YAW))
+        );
+        // Peeking twice must not consume the target early
+        assert!(mgr.has_pending_respawn(pid));
+        mgr.pending_arena_respawn.lock().unwrap().remove(&pid);
+        assert!(!mgr.has_pending_respawn(pid));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cooldown_uses_explicit_expiry_deadline() {
+        let dir = std::env::temp_dir().join(format!("fpvp_test_cd_{}", Uuid::new_v4()));
+        let mgr = test_manager(&dir);
+        let pid = Uuid::new_v4();
+        let t0 = Instant::now();
+        mgr.record_cooldown_for(pid, t0, Duration::from_secs(5));
+        assert!(mgr.is_on_cooldown(pid, t0));
+        assert!(mgr.is_on_cooldown(pid, t0 + Duration::from_secs(4)));
+        assert!(!mgr.is_on_cooldown(pid, t0 + Duration::from_secs(6)));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

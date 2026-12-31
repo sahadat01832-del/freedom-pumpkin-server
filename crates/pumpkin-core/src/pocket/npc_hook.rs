@@ -1477,14 +1477,32 @@ fn step_agent_task(server: &Arc<Server>, tag: &str, tick: u64) {
             last_attack_tick,
             strafe_dir,
         } => {
-            let Some(target) = server.get_player_by_name(target_name) else {
+            let target_lc = target_name.trim().to_ascii_lowercase();
+            let mob_mode = is_mob_target_selector(&target_lc);
+            let target_entity: Option<Arc<dyn EntityBase>> = if mob_mode {
+                find_nearest_hostile_mob(&world, cur_pos, 18.0, &target_lc)
+            } else if let Some(pl) = server.get_player_by_name(target_name) {
+                Some(pl as Arc<dyn EntityBase>)
+            } else {
+                find_nearest_hostile_mob(&world, cur_pos, 18.0, &target_lc)
+            };
+            let Some(target_ent) = target_entity else {
+                if mob_mode {
+                    // Stay alert? Stop cleanly and report when no hostile mob is nearby.
+                    keep_task = false;
+                    return_task(tag, cur_task, keep_task);
+                    return;
+                }
                 keep_task = false;
                 return_task(tag, cur_task, keep_task);
                 return;
             };
-            let tpos = target.living_entity.entity.pos.load();
-            // Respect SkyPortal safe zones for PvP safety.
-            if world.dimension.minecraft_name == "minecraft:overworld"
+            let target_base = target_ent.get_entity();
+            let tpos = target_base.pos.load();
+            let target_is_player = target_ent.get_player().is_some();
+            // Respect SkyPortal safe zones for PvP safety (never block killing hostile mobs inside/near spawn).
+            if target_is_player
+                && world.dimension.minecraft_name == "minecraft:overworld"
                 && (POCKET.sky_portal.is_in_exit_safezone(tpos.x.floor() as i32, tpos.z.floor() as i32)
                     || POCKET.sky_portal.is_in_sky_spawn_safezone(tpos.x.floor() as i32, tpos.z.floor() as i32))
             {
@@ -1494,7 +1512,7 @@ fn step_agent_task(server: &Arc<Server>, tag: &str, tick: u64) {
             }
             let (yaw, pitch) = compute_look_angles(
                 cur_pos,
-                Vector3::new(tpos.x, tpos.y + EYE_HEIGHT_APPROX, tpos.z),
+                Vector3::new(tpos.x, tpos.y + EYE_HEIGHT_APPROX * 0.7, tpos.z),
             );
             broadcast_rotation(&world, base, yaw, pitch);
 
@@ -1518,7 +1536,7 @@ fn step_agent_task(server: &Arc<Server>, tag: &str, tick: u64) {
             let dsq = dist_sq(cur_pos, tpos);
             if dsq > MELEE_RANGE_SQ {
                 let mut chase_path: VecDeque<GridPos> = compute_path(&world, cur_pos, tpos).into();
-                advance_along_path(&world, entity.as_ref(), cur_pos, tpos, 0.32, &mut chase_path);
+                advance_along_path(&world, entity.as_ref(), cur_pos, tpos, 0.34, &mut chase_path);
             } else {
                 // Lightweight strafe step + swing + melee hit on cooldown.
                 let dx = tpos.x - cur_pos.x;
@@ -1534,21 +1552,27 @@ fn step_agent_task(server: &Arc<Server>, tag: &str, tick: u64) {
                     *last_attack_tick = tick;
                     *strafe_dir = -*strafe_dir;
                     swing_hand(&world, base, false);
-                    // Objective 4: the actually-equipped weapon drives damage
-                    // (knockback rides the MOB_ATTACK damage pipeline).
                     let (dmg, weapon_name) = HOOK_STATE
                         .lock()
                         .ok()
                         .and_then(|s| s.agents.get(tag).map(equipped_weapon_damage))
-                        .unwrap_or((2.0, "bare_hand".to_owned()));
-                    let hit = target.living_entity.damage_with_context(
-                        target.as_ref(),
-                        dmg,
-                        DamageType::MOB_ATTACK,
-                        Some(cur_pos),
-                        Some(entity.as_ref()),
-                        Some(entity.as_ref()),
-                    );
+                        .unwrap_or((3.0, "bare_hand".to_owned()));
+                    let hit = if let Some(target_living) = target_ent.get_living_entity() {
+                        target_living.damage_with_context(
+                            target_ent.as_ref(),
+                            dmg,
+                            DamageType::MOB_ATTACK,
+                            Some(cur_pos),
+                            Some(entity.as_ref()),
+                            Some(entity.as_ref()),
+                        )
+                    } else {
+                        false
+                    };
+                    let target_label = target_ent
+                        .get_player()
+                        .map(|p| p.gameprofile.name.clone())
+                        .unwrap_or_else(|| target_base.entity_type.resource_name.to_string());
                     let tags = entity_tags(base);
                     let name = HOOK_STATE
                         .lock()
@@ -1560,7 +1584,7 @@ fn step_agent_task(server: &Arc<Server>, tag: &str, tick: u64) {
                         &tags,
                         &name,
                         "attack",
-                        target_name,
+                        &target_label,
                         &weapon_name,
                         if hit { "hit" } else { "blocked" },
                     ));
@@ -2115,8 +2139,39 @@ fn handle_command(server: &Arc<Server>, cmd: &NpcCommand, peer: SocketAddr) -> N
             NpcAck::ok(cmd_name, Some(uuid_str))
         }
         "attack" => {
-            let Some(target_name) = cmd.player.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
-                return NpcAck::err(cmd_name, Some(uuid_str), "missing player");
+            let target_name = cmd
+                .player
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("mob");
+            let target_lc = target_name.to_ascii_lowercase();
+            let from = base.pos.load();
+            let mob_mode = is_mob_target_selector(&target_lc);
+            let resolved_label = if let Some(pl) = server.get_player_by_name(target_name) {
+                if !mob_mode {
+                    format!("player {}", pl.gameprofile.name)
+                } else if let Some(mob) = find_nearest_hostile_mob(&world, from, 20.0, &target_lc) {
+                    format!(
+                        "{} at {:.1}m",
+                        mob.get_entity().entity_type.resource_name,
+                        dist_sq(from, mob.get_entity().pos.load()).sqrt()
+                    )
+                } else {
+                    return NpcAck::err(cmd_name, Some(uuid_str), "no hostile mobs within 20 blocks");
+                }
+            } else if let Some(mob) = find_nearest_hostile_mob(&world, from, 20.0, &target_lc) {
+                format!(
+                    "{} at {:.1}m",
+                    mob.get_entity().entity_type.resource_name,
+                    dist_sq(from, mob.get_entity().pos.load()).sqrt()
+                )
+            } else {
+                return NpcAck::err(
+                    cmd_name,
+                    Some(uuid_str),
+                    format!("no target '{target_name}' found within 20 blocks"),
+                );
             };
             if let Some(m) = entity.cast_any().downcast_ref::<MannequinEntity>() {
                 m.set_immovable(false);
@@ -2131,7 +2186,9 @@ fn handle_command(server: &Arc<Server>, cmd: &NpcCommand, peer: SocketAddr) -> N
                     strafe_dir: 1.0,
                 }),
             );
-            NpcAck::ok(cmd_name, Some(uuid_str))
+            let mut ack = NpcAck::ok(cmd_name, Some(uuid_str));
+            ack.status = Some(json!({"target": resolved_label}));
+            ack
         }
         "status" => {
             let pos = base.pos.load();
@@ -2696,9 +2753,12 @@ fn handle_command(server: &Arc<Server>, cmd: &NpcCommand, peer: SocketAddr) -> N
             }
         }
         "build_blueprint" => {
-            let Some(bp) = cmd.blueprint.as_ref() else {
-                return NpcAck::err(cmd_name, Some(uuid_str), "missing blueprint");
-            };
+            let default_bp = json!({
+                "kind": "house",
+                "size": [5, 4, 5],
+                "materials": { "oak_planks": 64, "oak_log": 12 }
+            });
+            let bp = cmd.blueprint.as_ref().unwrap_or(&default_bp);
             let pos = base.pos.load();
             let ox = cmd
                 .origin
@@ -4037,6 +4097,118 @@ fn entity_matches_target(entity: &dyn EntityBase, cmd: &NpcCommand) -> bool {
         return false;
     }
     false
+}
+
+fn is_mob_target_selector(target_lc: &str) -> bool {
+    matches!(
+        target_lc,
+        "" | "mob"
+            | "mobs"
+            | "monster"
+            | "monsters"
+            | "hostile"
+            | "hostiles"
+            | "enemy"
+            | "enemies"
+            | "nearest"
+            | "zombie"
+            | "husk"
+            | "drowned"
+            | "skeleton"
+            | "stray"
+            | "bogged"
+            | "creeper"
+            | "spider"
+            | "cave_spider"
+            | "enderman"
+            | "witch"
+            | "slime"
+            | "magma_cube"
+            | "phantom"
+            | "pillager"
+            | "vindicator"
+            | "evoker"
+            | "blaze"
+            | "wither_skeleton"
+            | "piglin_brute"
+            | "silverfish"
+            | "endermite"
+            | "warden"
+            | "breeze"
+    )
+}
+
+fn is_hostile_mob_name(res_name: &str) -> bool {
+    matches!(
+        res_name,
+        "zombie"
+            | "husk"
+            | "drowned"
+            | "zombie_villager"
+            | "skeleton"
+            | "stray"
+            | "bogged"
+            | "creeper"
+            | "spider"
+            | "cave_spider"
+            | "enderman"
+            | "witch"
+            | "slime"
+            | "magma_cube"
+            | "phantom"
+            | "pillager"
+            | "vindicator"
+            | "evoker"
+            | "ravager"
+            | "blaze"
+            | "wither_skeleton"
+            | "piglin_brute"
+            | "silverfish"
+            | "endermite"
+            | "warden"
+            | "breeze"
+    )
+}
+
+fn find_nearest_hostile_mob(
+    world: &World,
+    from: Vector3<f64>,
+    max_dist: f64,
+    selector_lc: &str,
+) -> Option<Arc<dyn EntityBase>> {
+    let max_dsq = max_dist * max_dist;
+    let generic = matches!(
+        selector_lc,
+        "" | "mob" | "mobs" | "monster" | "monsters" | "hostile" | "hostiles" | "enemy" | "enemies" | "nearest"
+    );
+    let mut best: Option<(f64, Arc<dyn EntityBase>)> = None;
+    for ent in world.entities.load().iter() {
+        let base = ent.get_entity();
+        if base.entity_type == &EntityType::PLAYER || base.entity_type == &EntityType::MANNEQUIN {
+            continue;
+        }
+        let Some(living) = ent.get_living_entity() else {
+            continue;
+        };
+        if !living.is_alive() {
+            continue;
+        }
+        let rname = base.entity_type.resource_name;
+        let matches = if generic {
+            is_hostile_mob_name(rname)
+        } else {
+            rname.eq_ignore_ascii_case(selector_lc)
+                || rname.contains(selector_lc)
+        };
+        if !matches {
+            continue;
+        }
+        let dsq = dist_sq(from, base.pos.load());
+        if dsq <= max_dsq && best.as_ref().is_none_or(|(b, _)| dsq < *b) {
+            best = Some((dsq, ent.clone()));
+        }
+    }
+    best.map(|(_, e)| e)
 }
 
 fn find_entity_by_tag(server: &Arc<Server>, tag: &str) -> Option<(Arc<World>, Arc<dyn EntityBase>)> {

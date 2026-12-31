@@ -5806,12 +5806,13 @@ impl World {
         let mut pvp_respawned = false;
         if let Some((arena_pos, arena_yaw)) = crate::pocket::POCKET
             .pvp_arena
-            .take_pending_arena_respawn(player.gameprofile.id)
+            .peek_pending_arena_respawn(player.gameprofile.id)
         {
             position = arena_pos;
             yaw = arena_yaw;
             pitch = 0.0;
-            respawn_dimension = self.dimension.clone();
+            // Always respawn PvP Arena players in the Overworld, never Nether/End.
+            respawn_dimension = default_world.dimension.clone();
             pvp_respawned = true;
         }
 
@@ -5860,6 +5861,10 @@ impl World {
                     // Skip the transfer if redirected back to the current world.
                     if destination.uuid != self.uuid {
                         if !destination.can_enter_chunk(player, position).await {
+                            warn!(
+                                "Cross-dimension respawn chunk unavailable for {} in {:?}; falling back to current world",
+                                player.gameprofile.name, destination.dimension.minecraft_name
+                            );
                             return;
                         }
                         debug!(
@@ -5870,6 +5875,10 @@ impl World {
                         // Detach from the old world before publishing into the new one, so no
                         // observer sees the player in a world whose chunk manager doesn't match.
                         if self.remove_player(player, false).await.is_none() {
+                            warn!(
+                                "Cross-dimension respawn remove_player returned None for {}",
+                                player.gameprofile.name
+                            );
                             return;
                         }
                         player.unload_watched_chunks(self).await;
@@ -5901,13 +5910,30 @@ impl World {
 
         // Cancelled or unresolved cross-dimension respawns fall back to the current
         // world's spawn below; otherwise the resolved values from the event apply.
-        let (target_world, position, yaw, pitch) = resolved_world.as_ref().map_or_else(
-            || (self.clone(), position, yaw, pitch),
-            |new_world| (new_world.clone(), position, yaw, pitch),
-        );
+        let (mut target_world, mut position, mut yaw, mut pitch) = resolved_world
+            .as_ref()
+            .map_or_else(
+                || (self.clone(), position, yaw, pitch),
+                |new_world| (new_world.clone(), position, yaw, pitch),
+            );
 
         if target_world.uuid == self.uuid && !target_world.can_enter_chunk(player, position).await {
-            return;
+            if pvp_respawned {
+                warn!(
+                    "[PvP] Arena respawn chunk unavailable for {}; falling back to spawn & restoring Survival inventory",
+                    player.gameprofile.name
+                );
+                pvp_respawned = false;
+                target_world = default_world.clone();
+                position = crate::pocket::pvp_arena::SPAWN_RETURN;
+                yaw = crate::pocket::pvp_arena::SPAWN_RETURN_YAW;
+                pitch = 0.0;
+            } else {
+                warn!(
+                    "Respawn chunk unavailable for {} at ({:.1}, {:.1}, {:.1}); continuing respawn so client is not stuck on Death Screen",
+                    player.gameprofile.name, position.x, position.y, position.z
+                );
+            }
         }
 
         // Notify plugins that the player has respawned (non-cancellable).
@@ -5980,6 +6006,11 @@ impl World {
             player.set_experience(0, 0.0, 0);
             player.inventory.clear();
         }
+        // Finalize PvP state AFTER `!keep_inventory` wipe so restored Survival
+        // inventory is never destroyed on respawn.
+        crate::pocket::POCKET
+            .pvp_arena
+            .finish_player_respawn(player, pvp_respawned);
 
         player.get_entity().set_pos(position);
         player.get_entity().set_rotation(yaw, pitch);
@@ -5992,6 +6023,8 @@ impl World {
         player.get_entity().fall_distance.store(0.0);
         // Restore health last so pickups only resume at the respawn position.
         player.living_entity.reset_state();
+        player.send_health();
+        player.send_abilities_update();
         if let Some(client) = player.client.bedrock() {
             client
                 .send_packet(&pumpkin_protocol::bedrock::server::SRespawn {

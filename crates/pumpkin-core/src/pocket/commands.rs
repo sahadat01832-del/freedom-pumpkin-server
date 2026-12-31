@@ -188,6 +188,14 @@ impl CommandExecutor for HomeExecutor {
         let Some(player) = context.source.as_player() else {
             return Ok(0);
         };
+        if POCKET.pvp_arena.is_in_pvp(player.gameprofile.id)
+            || crate::pocket::pvp_arena::PvpArenaManager::is_pos_in_arena(player.position())
+        {
+            player.send_system_message(&TextComponent::text(
+                "§c[PvP] Use /leavepvp or the North Gate to leave PvP Arena safely!",
+            ));
+            return Ok(0);
+        }
         let Some(h) = POCKET.smp.get_home(&player.gameprofile.name) else {
             player.send_system_message(&TextComponent::text(
                 "§eNo home set yet. Run /sethome first.",
