@@ -102,6 +102,7 @@ jobs:
           "$toolchain_bin/llvm-readelf" -h "$bin" | grep -q "Machine:.*ARM"
           mkdir -p dist
           cp -f "$bin" dist/pumpkin-server
+          "$toolchain_bin/llvm-strip" --strip-debug dist/pumpkin-server
           chmod 755 dist/pumpkin-server
           sha256sum dist/pumpkin-server > dist/pumpkin-server.sha256
           ls -lh dist/pumpkin-server

@@ -504,6 +504,11 @@ impl PvpArenaManager {
             && pos.z <= ARENA_MAX_Z
     }
 
+    #[must_use]
+    pub fn is_protected_shulker(pos: &BlockPos) -> bool {
+        SHULKER_POSITIONS.contains(&(pos.0.x, pos.0.y, pos.0.z))
+    }
+
     fn is_on_cooldown(&self, uuid: Uuid, now: Instant) -> bool {
         self.cooldowns
             .lock()
@@ -734,6 +739,7 @@ impl PvpArenaManager {
         if !self.is_in_pvp(player.gameprofile.id) {
             return false;
         }
+        self.record_cooldown(player.gameprofile.id, Instant::now());
         let restored = self.clear_pvp_and_restore_survival(player);
         if restored {
             player.send_system_message(&TextComponent::text(
@@ -809,6 +815,9 @@ impl PvpArenaManager {
         }
 
         for player in players.iter() {
+            if !player.living_entity.is_alive() {
+                continue;
+            }
             let pid = player.gameprofile.id;
             let pos = player.living_entity.entity.pos.load();
             let in_pvp = self.is_in_pvp(pid);

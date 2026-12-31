@@ -7713,6 +7713,13 @@ impl Player {
     }
 
     pub fn drop_item(&self, item_stack: ItemStack) {
+        if crate::pocket::POCKET.pvp_arena.is_in_pvp(self.gameprofile.id)
+            || crate::pocket::pvp_arena::PvpArenaManager::is_pos_in_arena(
+                self.living_entity.entity.pos.load(),
+            )
+        {
+            return;
+        }
         self.increment_stat(
             statistics::StatisticCategory::Dropped,
             item_stack.item.id as i32,
@@ -7750,6 +7757,14 @@ impl Player {
     }
 
     pub fn drop_held_item(&self, drop_stack: bool) {
+        if crate::pocket::POCKET.pvp_arena.is_in_pvp(self.gameprofile.id)
+            || crate::pocket::pvp_arena::PvpArenaManager::is_pos_in_arena(self.position())
+        {
+            self.send_system_message(&TextComponent::text(
+                "§c[PvP] Dropping items is disabled in PvP Arena!",
+            ));
+            return;
+        }
         let mut item_stack = self.inventory().held_item();
 
         if item_stack.is_empty() {

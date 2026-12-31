@@ -7233,6 +7233,14 @@ impl World {
         entity: Arc<dyn EntityBase>,
         before_spawn: impl FnOnce() -> bool,
     ) -> bool {
+        if entity.get_entity().entity_type.id == EntityType::ITEM.id
+            && self.dimension.minecraft_name == "minecraft:overworld"
+            && crate::pocket::pvp_arena::PvpArenaManager::is_pos_in_arena(
+                entity.get_entity().pos.load(),
+            )
+        {
+            return false;
+        }
         let mut event = crate::plugin::api::events::entity::entity_spawn::EntitySpawnEvent::new(
             entity.get_entity().entity_id,
             entity.get_entity().entity_type.id.to_string(),
@@ -8008,6 +8016,11 @@ impl World {
         if self.reject_protected_break(cause, position) {
             return None;
         }
+        if self.dimension.minecraft_name == "minecraft:overworld"
+            && crate::pocket::pvp_arena::PvpArenaManager::is_protected_shulker(position)
+        {
+            return None;
+        }
 
         let (broken_block, broken_block_state) = self.get_block_and_state(position);
         if broken_block_state.is_air() || expected.is_some_and(|id| id != broken_block_state.id) {
@@ -8712,6 +8725,11 @@ impl World {
         if stack.is_empty() {
             return;
         }
+        if self.dimension.minecraft_name == "minecraft:overworld"
+            && crate::pocket::pvp_arena::PvpArenaManager::is_pos_in_arena(spawn_pos)
+        {
+            return;
+        }
         let entity = Entity::new(self.clone(), spawn_pos, &EntityType::ITEM);
         if !self.fire_item_spawn_event(&entity, &stack) {
             return;
@@ -8785,6 +8803,12 @@ impl World {
                 Vector3::new(delta_x, delta_y, delta_z),
             )
         };
+
+        if self.dimension.minecraft_name == "minecraft:overworld"
+            && crate::pocket::pvp_arena::PvpArenaManager::is_pos_in_arena(spawn_pos)
+        {
+            return;
+        }
 
         let entity = Entity::new(self.clone(), spawn_pos, &EntityType::ITEM);
         if !self.fire_item_spawn_event(&entity, &stack) {
