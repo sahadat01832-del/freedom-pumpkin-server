@@ -1069,6 +1069,73 @@ pub fn register(dispatcher: &mut CommandDispatcher, registry: &PermissionRegistr
                 ),
             ),
     );
+struct PvpEnterExecutor;
+impl CommandExecutor for PvpEnterExecutor {
+    fn execute(&self, context: &CommandContext) -> CommandExecutorResult {
+        let Some(player) = context.source.as_player() else {
+            context
+                .source
+                .send_feedback(TextComponent::text("Only players can use /pvp."), false);
+            return Ok(0);
+        };
+        let worlds = context.server().worlds.load();
+        let Some(overworld) = worlds
+            .iter()
+            .find(|w| w.dimension.minecraft_name == "minecraft:overworld")
+            .cloned()
+        else {
+            return Ok(0);
+        };
+        if POCKET.pvp_arena.is_in_pvp(player.gameprofile.id) {
+            player.send_system_message(&TextComponent::text(
+                "§eYou are already in the PvP Arena! Use §b/leavepvp §eor walk through the North Gate to exit.",
+            ));
+            return Ok(1);
+        }
+        POCKET.pvp_arena.enter_arena(&player, &overworld);
+        Ok(1)
+    }
+}
+
+struct PvpLeaveExecutor;
+impl CommandExecutor for PvpLeaveExecutor {
+    fn execute(&self, context: &CommandContext) -> CommandExecutorResult {
+        let Some(player) = context.source.as_player() else {
+            context
+                .source
+                .send_feedback(TextComponent::text("Only players can use /leavepvp."), false);
+            return Ok(0);
+        };
+        let worlds = context.server().worlds.load();
+        let overworld = worlds
+            .iter()
+            .find(|w| w.dimension.minecraft_name == "minecraft:overworld")
+            .cloned();
+        if !POCKET.pvp_arena.is_in_pvp(player.gameprofile.id) {
+            player.send_system_message(&TextComponent::text(
+                "§eYou are not currently in the PvP Arena.",
+            ));
+            return Ok(1);
+        }
+        POCKET
+            .pvp_arena
+            .exit_arena(&player, overworld.as_ref(), true, "/leavepvp");
+        Ok(1)
+    }
+}
+
+    dispatcher.register(
+        command("pvp", "Enter or leave the Floating Sky PvP Arena (saves & restores Survival inventory).")
+            .requires("pumpkinpocket:command.smp")
+            .executes(PvpEnterExecutor)
+            .then(literal("leave").executes(PvpLeaveExecutor))
+            .then(literal("exit").executes(PvpLeaveExecutor)),
+    );
+    dispatcher.register(
+        command("leavepvp", "Leave the Floating Sky PvP Arena and restore your Survival inventory.")
+            .requires("pumpkinpocket:command.smp")
+            .executes(PvpLeaveExecutor),
+    );
     dispatcher.register(
         command("ai", "OP-only Freedom SMP AI agent controls.")
             .requires("pumpkinpocket:command.ai")

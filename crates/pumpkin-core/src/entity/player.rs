@@ -7424,8 +7424,9 @@ impl Player {
         ));
 
         let keep_inventory = { self.world().level_info.load().game_rules.keep_inventory };
+        let pvp_handled = crate::pocket::POCKET.pvp_arena.on_player_death(self);
 
-        if !keep_inventory {
+        if !keep_inventory && !pvp_handled {
             let (main_inv, equipment) = {
                 let inventory = self.inventory();
                 let mut main_inv = inventory

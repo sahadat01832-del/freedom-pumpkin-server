@@ -12,6 +12,7 @@ pub mod multiversion;
 pub mod npc_agent;
 pub mod npc_hook;
 pub mod pregen;
+pub mod pvp_arena;
 pub mod security;
 pub mod skin;
 pub mod sky_portal;
@@ -27,6 +28,7 @@ use self::events::EventRuntime;
 use self::features::FeatureRuntime;
 use self::model3d::ModelStore;
 use self::pregen::PregenController;
+use self::pvp_arena::PvpArenaManager;
 use self::security::SecurityManager;
 use self::skin::SkinStore;
 use self::sky_portal::SkyPortalManager;
@@ -40,6 +42,7 @@ pub struct PocketRuntime {
     pub skins: SkinStore,
     pub models: ModelStore,
     pub sky_portal: SkyPortalManager,
+    pub pvp_arena: PvpArenaManager,
     pub smp: SmpManager,
     pub events: EventRuntime,
     pub features: FeatureRuntime,
@@ -70,6 +73,7 @@ impl PocketRuntime {
                 "data/sky_portal.json",
                 "data/sky_portal_visited.json",
             ),
+            pvp_arena: PvpArenaManager::load(),
             smp: SmpManager::load("pocket-homes.json", "pocket-claims.json"),
             events: EventRuntime::new(events_dir),
             features: FeatureRuntime::new(features_dir),

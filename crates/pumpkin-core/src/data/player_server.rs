@@ -52,6 +52,8 @@ impl ServerPlayerData {
             .on_closed(player.as_ref());
         player.on_handled_screen_closed();
 
+        crate::pocket::POCKET.pvp_arena.on_player_leave(player);
+
         self.extract_data_and_save_player(player)
     }
 
