@@ -1,22 +1,27 @@
-//! Native Floating Sky PvP Arena portal controller + bulletproof Survival
-//! inventory save / clear / restore on enter and on ANY exit (return gate,
-//! /leavepvp, /spawn, /sky, /hub, teleporting out, falling off, death, or disconnect).
+//! Native Floating Sky PvP Arena controller:
+//! - Ground Spawn + Obsidian Sky Citadel PVP Portals + Arena Return Gate + /pvp & /leavepvp
+//! - Bulletproof Survival inventory save / clear / restore on enter and on ANY exit
+//! - Smooth, animated block-by-block arena regeneration (bottom-to-top with particles & chimes)
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
+use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use pumpkin_data::BlockStateId;
 use pumpkin_data::data_component_impl::EquipmentSlot;
 use pumpkin_data::item_stack::ItemStack;
 use pumpkin_data::particle::Particle;
 use pumpkin_data::sound::{Sound, SoundCategory};
 use pumpkin_inventory::screen_handler::ScreenHandler;
 use pumpkin_nbt::compound::NbtCompound;
+use pumpkin_util::math::position::BlockPos;
 use pumpkin_util::math::vector3::Vector3;
 use pumpkin_util::text::TextComponent;
+use pumpkin_world::world::BlockFlags;
 use tracing::{error, info};
 use uuid::Uuid;
 
@@ -27,28 +32,159 @@ use crate::server::Server;
 use crate::world::World;
 
 const SAVED_INV_DIR: &str = "data/pvp_saved_inv";
+const SNAPSHOT_PATH: &str = "data/pvp_arena_snapshot.bin";
+const SNAPSHOT_MAGIC: &[u8; 4] = b"FPVP";
 const COOLDOWN_SECS: u64 = 3;
 
-// Arena bounding box for (220, 178, 0) 71x71 floating island.
-const ARENA_MIN_X: f64 = 176.0;
-const ARENA_MAX_X: f64 = 264.0;
-const ARENA_MIN_Y: f64 = 162.0;
-const ARENA_MAX_Y: f64 = 230.0;
-const ARENA_MIN_Z: f64 = -44.0;
-const ARENA_MAX_Z: f64 = 44.0;
+// Expanded bounding box for the redesigned 91x91 floating island at (220, 178, 0).
+const ARENA_MIN_X: f64 = 168.0;
+const ARENA_MAX_X: f64 = 272.0;
+const ARENA_MIN_Y: f64 = 158.0;
+const ARENA_MAX_Y: f64 = 235.0;
+const ARENA_MIN_Z: f64 = -52.0;
+const ARENA_MAX_Z: f64 = 52.0;
 
-// Arena arrival (on North entry rim, right next to the 6 crazy-loot Shulker Boxes)
-const ARENA_ARRIVAL: Vector3<f64> = Vector3::new(220.5, 181.0, -29.0);
+// Snapshot volume covering the entire redesigned 91x91 island + trees + archway + underside.
+const SNAP_MIN_X: i32 = 173;
+const SNAP_MIN_Y: i32 = 161;
+const SNAP_MIN_Z: i32 = -47;
+const SNAP_DX: usize = 95; // 173..=267
+const SNAP_DY: usize = 46; // 161..=206
+const SNAP_DZ: usize = 95; // -47..=47
+
+// Animated block regeneration tuning (lightweight for armv7 A6+)
+const SCAN_BATCH_PER_TICK: usize = 2048;
+const RESTORE_DELAY_SECS: u64 = 8;
+const RESTORE_BLOCKS_PER_WAVE: usize = 3;
+
+// Arena arrival (on North entry rim, right between the 2 Loot Pavilions)
+const ARENA_ARRIVAL: Vector3<f64> = Vector3::new(220.5, 181.0, -38.0);
 const ARENA_ARRIVAL_YAW: f32 = 0.0;
 
 // Safe return spot at Ground Spawn Courtyard (in front of Chisa)
 const SPAWN_RETURN: Vector3<f64> = Vector3::new(6.5, 65.0, 41.5);
 const SPAWN_RETURN_YAW: f32 = 90.0;
 
+// Coordinates of the 6 Crazy-Loot Shulker Boxes (never clobber if still present)
+const SHULKER_POSITIONS: [(i32, i32, i32); 6] = [
+    (210, 181, -40),
+    (211, 181, -40),
+    (212, 181, -40),
+    (228, 181, -40),
+    (229, 181, -40),
+    (230, 181, -40),
+];
+
+struct ArenaSnapshot {
+    min_x: i32,
+    min_y: i32,
+    min_z: i32,
+    dx: usize,
+    dy: usize,
+    dz: usize,
+    blocks: Vec<BlockStateId>,
+}
+
+impl ArenaSnapshot {
+    #[inline]
+    fn total(&self) -> usize {
+        self.dx * self.dy * self.dz
+    }
+
+    #[inline]
+    fn coords_of(&self, idx: usize) -> (i32, i32, i32) {
+        let plane = self.dx * self.dz;
+        let y_off = idx / plane;
+        let rem = idx % plane;
+        let z_off = rem / self.dx;
+        let x_off = rem % self.dx;
+        (
+            self.min_x + x_off as i32,
+            self.min_y + y_off as i32,
+            self.min_z + z_off as i32,
+        )
+    }
+
+    fn save_to_disk(&self, path: &PathBuf) -> Result<(), String> {
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let tmp = path.with_extension("bin.tmp");
+        let mut f = File::create(&tmp).map_err(|e| format!("create tmp failed: {e}"))?;
+        f.write_all(SNAPSHOT_MAGIC).map_err(|e| e.to_string())?;
+        for v in [
+            self.min_x,
+            self.min_y,
+            self.min_z,
+            self.dx as i32,
+            self.dy as i32,
+            self.dz as i32,
+        ] {
+            f.write_all(&v.to_le_bytes()).map_err(|e| e.to_string())?;
+        }
+        let mut buf = Vec::with_capacity(self.blocks.len() * 2);
+        for &b in &self.blocks {
+            buf.extend_from_slice(&b.to_le_bytes());
+        }
+        f.write_all(&buf).map_err(|e| e.to_string())?;
+        f.sync_all().map_err(|e| e.to_string())?;
+        drop(f);
+        fs::rename(&tmp, path).map_err(|e| format!("rename failed: {e}"))?;
+        Ok(())
+    }
+
+    fn load_from_disk(path: &PathBuf) -> Option<Self> {
+        let mut f = File::open(path).ok()?;
+        let mut hdr = [0u8; 28];
+        f.read_exact(&mut hdr).ok()?;
+        if &hdr[0..4] != SNAPSHOT_MAGIC {
+            return None;
+        }
+        let read_i32 = |off: usize| -> i32 {
+            i32::from_le_bytes([hdr[off], hdr[off + 1], hdr[off + 2], hdr[off + 3]])
+        };
+        let min_x = read_i32(4);
+        let min_y = read_i32(8);
+        let min_z = read_i32(12);
+        let dx = read_i32(16) as usize;
+        let dy = read_i32(20) as usize;
+        let dz = read_i32(24) as usize;
+        let total = dx.checked_mul(dy)?.checked_mul(dz)?;
+        if total == 0 || total > 2_000_000 {
+            return None;
+        }
+        let mut raw = vec![0u8; total * 2];
+        f.read_exact(&mut raw).ok()?;
+        let mut blocks = Vec::with_capacity(total);
+        for chunk in raw.chunks_exact(2) {
+            blocks.push(u16::from_le_bytes([chunk[0], chunk[1]]));
+        }
+        Some(Self {
+            min_x,
+            min_y,
+            min_z,
+            dx,
+            dy,
+            dz,
+            blocks,
+        })
+    }
+}
+
+struct RegenState {
+    snapshot: Option<ArenaSnapshot>,
+    scan_cursor: usize,
+    dirty: HashMap<(i32, i32, i32), (BlockStateId, Instant)>,
+    force_immediate: bool,
+    sound_counter: u32,
+}
+
 pub struct PvpArenaManager {
     saved_dir: PathBuf,
+    snapshot_path: PathBuf,
     in_pvp: Mutex<HashSet<Uuid>>,
     cooldowns: Mutex<HashMap<Uuid, Instant>>,
+    regen: Mutex<RegenState>,
     tick_counter: AtomicU64,
     ground_portal: PortalBox,
     sky_portal: PortalBox,
@@ -70,10 +206,29 @@ impl PvpArenaManager {
                 }
             }
         }
+        let snapshot_path = PathBuf::from(SNAPSHOT_PATH);
+        let loaded_snap = ArenaSnapshot::load_from_disk(&snapshot_path);
+        if let Some(ref s) = loaded_snap {
+            info!(
+                "[PvP] Loaded arena regen snapshot ({}x{}x{} = {} blocks)",
+                s.dx,
+                s.dy,
+                s.dz,
+                s.total()
+            );
+        }
         Self {
             saved_dir,
+            snapshot_path,
             in_pvp: Mutex::new(initial),
             cooldowns: Mutex::new(HashMap::new()),
+            regen: Mutex::new(RegenState {
+                snapshot: loaded_snap,
+                scan_cursor: 0,
+                dirty: HashMap::new(),
+                force_immediate: false,
+                sound_counter: 0,
+            }),
             tick_counter: AtomicU64::new(0),
             ground_portal: PortalBox {
                 x: 14.5,
@@ -102,15 +257,221 @@ impl PvpArenaManager {
             return_portal: PortalBox {
                 x: 220.5,
                 y: 183.0,
-                z: -33.0,
-                rx: 2.8,
-                ry: 3.0,
-                rz: 1.8,
+                z: -42.0,
+                rx: 3.0,
+                ry: 3.5,
+                rz: 2.0,
                 arrival_x: ARENA_ARRIVAL.x,
                 arrival_y: ARENA_ARRIVAL.y,
                 arrival_z: ARENA_ARRIVAL.z,
                 arrival_yaw: ARENA_ARRIVAL_YAW,
             },
+        }
+    }
+
+    /// Captures the current live arena blocks into `data/pvp_arena_snapshot.bin`
+    /// so animated block-by-block regeneration always rebuilds to this exact design.
+    pub fn capture_snapshot(&self, world: &Arc<World>) -> Result<usize, String> {
+        let total = SNAP_DX * SNAP_DY * SNAP_DZ;
+        let mut blocks = Vec::with_capacity(total);
+        let mut loaded_count = 0usize;
+        for y_off in 0..SNAP_DY {
+            let y = SNAP_MIN_Y + y_off as i32;
+            for z_off in 0..SNAP_DZ {
+                let z = SNAP_MIN_Z + z_off as i32;
+                for x_off in 0..SNAP_DX {
+                    let x = SNAP_MIN_X + x_off as i32;
+                    let pos = BlockPos::new(x, y, z);
+                    let id = match world.get_block_state_id_if_loaded(&pos) {
+                        Some(st) => {
+                            loaded_count += 1;
+                            st
+                        }
+                        None => 0,
+                    };
+                    blocks.push(id);
+                }
+            }
+        }
+        if loaded_count < total / 2 {
+            return Err(format!(
+                "Arena chunks not fully loaded ({loaded_count}/{total}). Stand at the PvP Arena and run /pvp snapshot again."
+            ));
+        }
+        let snap = ArenaSnapshot {
+            min_x: SNAP_MIN_X,
+            min_y: SNAP_MIN_Y,
+            min_z: SNAP_MIN_Z,
+            dx: SNAP_DX,
+            dy: SNAP_DY,
+            dz: SNAP_DZ,
+            blocks,
+        };
+        snap.save_to_disk(&self.snapshot_path)?;
+        let mut st = self
+            .regen
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        st.snapshot = Some(snap);
+        st.scan_cursor = 0;
+        st.dirty.clear();
+        st.force_immediate = false;
+        info!(
+            "[PvP] Captured arena regen snapshot ({} blocks saved to {})",
+            total,
+            self.snapshot_path.display()
+        );
+        Ok(total)
+    }
+
+    /// Triggers an immediate animated wave repair of all modified arena blocks.
+    pub fn trigger_regen_now(&self, world: &Arc<World>) -> usize {
+        let mut st = self
+            .regen
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(ref snap) = st.snapshot else {
+            return 0;
+        };
+        let now = Instant::now();
+        let total = snap.total();
+        let mut queued = 0usize;
+        for idx in 0..total {
+            let orig = snap.blocks[idx];
+            let (x, y, z) = snap.coords_of(idx);
+            let pos = BlockPos::new(x, y, z);
+            if let Some(cur) = world.get_block_state_id_if_loaded(&pos)
+                && cur != orig
+            {
+                if SHULKER_POSITIONS.contains(&(x, y, z)) && cur != 0 {
+                    continue;
+                }
+                st.dirty.insert((x, y, z), (orig, now));
+                queued += 1;
+            }
+        }
+        st.force_immediate = true;
+        queued
+    }
+
+    fn tick_animated_regen(&self, world: &Arc<World>, arena_has_players: bool) {
+        let mut st = self
+            .regen
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+        // Auto-capture snapshot once if missing and arena chunks are loaded
+        if st.snapshot.is_none() {
+            drop(st);
+            let center_loaded = world
+                .get_block_state_id_if_loaded(&BlockPos::new(220, 178, 0))
+                .is_some_and(|id| id != 0);
+            if center_loaded {
+                let _ = self.capture_snapshot(world);
+            }
+            return;
+        }
+
+        // Skip scanning if nobody is near the arena and nothing is dirty
+        if !arena_has_players && st.dirty.is_empty() {
+            return;
+        }
+
+        let now = Instant::now();
+        // 1. Rolling lightweight scan (2,048 blocks per tick -> <0.1ms)
+        if let Some(ref snap) = st.snapshot {
+            let total = snap.total();
+            let mut cursor = st.scan_cursor % total;
+            for _ in 0..SCAN_BATCH_PER_TICK {
+                let orig = snap.blocks[cursor];
+                let (x, y, z) = snap.coords_of(cursor);
+                let pos = BlockPos::new(x, y, z);
+                if let Some(cur) = world.get_block_state_id_if_loaded(&pos) {
+                    if cur != orig {
+                        // Protect the 6 loot shulkers unless completely broken to air
+                        if !(SHULKER_POSITIONS.contains(&(x, y, z)) && cur != 0) {
+                            st.dirty.entry((x, y, z)).or_insert((orig, now));
+                        }
+                    } else {
+                        st.dirty.remove(&(x, y, z));
+                    }
+                }
+                cursor += 1;
+                if cursor >= total {
+                    cursor = 0;
+                }
+            }
+            st.scan_cursor = cursor;
+        }
+
+        if st.dirty.is_empty() {
+            st.force_immediate = false;
+            return;
+        }
+
+        // 2. Pick up to RESTORE_BLOCKS_PER_WAVE eligible blocks sorted bottom-to-top (Y asc, then spiral from center)
+        let delay = if st.force_immediate {
+            Duration::from_secs(0)
+        } else {
+            Duration::from_secs(RESTORE_DELAY_SECS)
+        };
+
+        let mut ready: Vec<((i32, i32, i32), BlockStateId)> = st
+            .dirty
+            .iter()
+            .filter(|(_, (_, seen))| now.duration_since(*seen) >= delay)
+            .map(|(&coords, &(orig, _))| (coords, orig))
+            .collect();
+
+        if ready.is_empty() {
+            return;
+        }
+
+        // Bottom-to-top, inside-out order creates a gorgeous animated rebuild wave!
+        ready.sort_unstable_by_key(|&((x, y, z), _)| {
+            let dx = x - 220;
+            let dz = z;
+            (y, dx * dx + dz * dz)
+        });
+
+        let wave_count = ready.len().min(RESTORE_BLOCKS_PER_WAVE);
+        let mut to_restore = Vec::with_capacity(wave_count);
+        for (coords, orig) in ready.into_iter().take(wave_count) {
+            st.dirty.remove(&coords);
+            to_restore.push((coords, orig));
+        }
+        st.sound_counter = st.sound_counter.wrapping_add(1);
+        let play_sound = st.sound_counter % 3 == 0;
+        drop(st);
+
+        // 3. Apply block-by-block with magic particle pop + soft chime
+        let flags = BlockFlags::NOTIFY_LISTENERS
+            | BlockFlags::SKIP_DROPS
+            | BlockFlags::SKIP_BLOCK_ADDED_CALLBACK;
+        for (i, ((x, y, z), orig)) in to_restore.into_iter().enumerate() {
+            let pos = BlockPos::new(x, y, z);
+            world.set_block_state(&pos, orig, flags);
+            let ppos = Vector3::new(f64::from(x) + 0.5, f64::from(y) + 0.6, f64::from(z) + 0.5);
+            world.spawn_particle(
+                ppos,
+                Vector3::new(0.25, 0.25, 0.25),
+                0.02,
+                if orig == 0 { 3 } else { 5 },
+                if orig == 0 {
+                    Particle::Cloud
+                } else {
+                    Particle::EndRod
+                },
+            );
+            if play_sound && i == 0 {
+                world.play_sound_raw(
+                    Sound::BlockAmethystBlockChime as u16,
+                    SoundCategory::Blocks,
+                    &ppos,
+                    0.35,
+                    1.35,
+                );
+            }
         }
     }
 
@@ -198,7 +559,6 @@ impl PvpArenaManager {
     fn save_survival_and_clear(&self, player: &Player) -> bool {
         let uuid = player.gameprofile.id;
         let path = self.inv_path(uuid);
-        // Never overwrite an already-saved survival inventory.
         if !path.exists() {
             let _ = fs::create_dir_all(&self.saved_dir);
             let mut nbt = NbtCompound::new();
@@ -207,18 +567,27 @@ impl PvpArenaManager {
             match File::create(&tmp) {
                 Ok(file) => {
                     if let Err(e) = pumpkin_nbt::nbt_compress::write_gzip_compound_tag(nbt, file) {
-                        error!("[PvP] Failed writing saved inventory for {}: {e}", player.gameprofile.name);
+                        error!(
+                            "[PvP] Failed writing saved inventory for {}: {e}",
+                            player.gameprofile.name
+                        );
                         let _ = fs::remove_file(&tmp);
                         return false;
                     }
                     if let Err(e) = fs::rename(&tmp, &path) {
-                        error!("[PvP] Failed renaming saved inventory for {}: {e}", player.gameprofile.name);
+                        error!(
+                            "[PvP] Failed renaming saved inventory for {}: {e}",
+                            player.gameprofile.name
+                        );
                         let _ = fs::remove_file(&tmp);
                         return false;
                     }
                 }
                 Err(e) => {
-                    error!("[PvP] Failed creating saved inventory for {}: {e}", player.gameprofile.name);
+                    error!(
+                        "[PvP] Failed creating saved inventory for {}: {e}",
+                        player.gameprofile.name
+                    );
                     return false;
                 }
             }
@@ -248,7 +617,11 @@ impl PvpArenaManager {
         {
             Some(nbt) => nbt,
             None => {
-                error!("[PvP] Failed reading saved inventory for {} at {}", player.gameprofile.name, path.display());
+                error!(
+                    "[PvP] Failed reading saved inventory for {} at {}",
+                    player.gameprofile.name,
+                    path.display()
+                );
                 return false;
             }
         };
@@ -263,8 +636,6 @@ impl PvpArenaManager {
         true
     }
 
-    /// Enters the Floating Sky PvP Arena: saves Survival inventory, clears all items,
-    /// restores health/hunger, and teleports next to the 6 crazy-loot Shulker Boxes.
     pub fn enter_arena(&self, player: &Arc<Player>, world: &Arc<World>) {
         let uuid = player.gameprofile.id;
         self.record_cooldown(uuid, Instant::now());
@@ -310,9 +681,13 @@ impl PvpArenaManager {
         info!("[PvP] {} entered Floating Sky PvP Arena", player.gameprofile.name);
     }
 
-    /// Exits the Floating Sky PvP Arena: clears ALL PvP loot, restores exact Survival
-    /// inventory, and optionally teleports back to Ground Spawn.
-    pub fn exit_arena(&self, player: &Arc<Player>, world: Option<&Arc<World>>, teleport_to_spawn: bool, reason: &str) {
+    pub fn exit_arena(
+        &self,
+        player: &Arc<Player>,
+        world: Option<&Arc<World>>,
+        teleport_to_spawn: bool,
+        reason: &str,
+    ) {
         let uuid = player.gameprofile.id;
         self.record_cooldown(uuid, Instant::now());
         let restored = self.clear_pvp_and_restore_survival(player);
@@ -338,12 +713,13 @@ impl PvpArenaManager {
             player.send_system_message(&TextComponent::text(format!(
                 "§6§l[PvP Arena] §aPvP items cleared & your Survival inventory has been restored! §7({reason})"
             )));
-            info!("[PvP] {} exited PvP Arena ({reason}) — Survival inventory restored", player.gameprofile.name);
+            info!(
+                "[PvP] {} exited PvP Arena ({reason}) — Survival inventory restored",
+                player.gameprofile.name
+            );
         }
     }
 
-    /// Called on player death BEFORE normal item drops.
-    /// Returns `true` if the player was in PvP (caller must skip dropping PvP loot).
     pub fn on_player_death(&self, player: &Player) -> bool {
         if !self.is_in_pvp(player.gameprofile.id) {
             return false;
@@ -353,27 +729,35 @@ impl PvpArenaManager {
             player.send_system_message(&TextComponent::text(
                 "§6§l[PvP Arena] §eYou died in PvP! PvP loot cleared & your Survival inventory is restored.",
             ));
-            info!("[PvP] {} died in PvP — cleared PvP loot & restored Survival inventory", player.gameprofile.name);
+            info!(
+                "[PvP] {} died in PvP — cleared PvP loot & restored Survival inventory",
+                player.gameprofile.name
+            );
         }
         true
     }
 
-    /// Called on disconnect BEFORE player data is saved to disk.
     pub fn on_player_leave(&self, player: &Arc<Player>) {
         if !self.is_in_pvp(player.gameprofile.id) {
             return;
         }
         if self.clear_pvp_and_restore_survival(player) {
-            // Move player back to safe spawn so on next join they aren't stuck in PvP with Survival gear.
             player.living_entity.entity.pos.store(SPAWN_RETURN);
-            info!("[PvP] {} disconnected in PvP — restored Survival inventory before save", player.gameprofile.name);
+            info!(
+                "[PvP] {} disconnected in PvP — restored Survival inventory before save",
+                player.gameprofile.name
+            );
         }
     }
 
-    /// Ticked every server tick; runs lightweight AABB portal & boundary checks every 5 ticks.
+    /// Ticked every server tick:
+    /// - Every 2 ticks (100ms): runs animated block-by-block regeneration
+    /// - Every 5 ticks (250ms): runs portal AABB & arena exit checks
     pub fn tick(&self, server: &Arc<Server>) {
         let tick = self.tick_counter.fetch_add(1, Ordering::Relaxed);
-        if tick % 5 != 0 {
+        let run_regen = tick % 2 == 0;
+        let run_portals = tick % 5 == 0;
+        if !run_regen && !run_portals {
             return;
         }
         let worlds = server.worlds.load();
@@ -384,9 +768,21 @@ impl PvpArenaManager {
         let Some(overworld) = overworld else {
             return;
         };
+
+        let players = overworld.players.load();
+        let arena_has_players = players
+            .iter()
+            .any(|p| Self::is_pos_in_arena(p.living_entity.entity.pos.load()));
+
+        if run_regen {
+            self.tick_animated_regen(&overworld, arena_has_players);
+        }
+
+        if !run_portals {
+            return;
+        }
         let now = Instant::now();
 
-        // Check players in non-overworld dimensions (if someone warped to Nether/End while in PvP)
         for world in worlds.iter() {
             if world.dimension.minecraft_name == "minecraft:overworld" {
                 continue;
@@ -398,7 +794,6 @@ impl PvpArenaManager {
             }
         }
 
-        let players = overworld.players.load();
         if players.is_empty() {
             return;
         }
@@ -413,7 +808,6 @@ impl PvpArenaManager {
                     self.exit_arena(player, Some(&overworld), true, "return gate");
                     continue;
                 }
-                // Any other way out of the arena (tp, /spawn, /sky, /home, pearl, falling off island)
                 if !Self::is_pos_in_arena(pos) {
                     let fell_near_island = pos.y < ARENA_MIN_Y
                         && pos.x >= ARENA_MIN_X - 24.0
@@ -424,7 +818,11 @@ impl PvpArenaManager {
                         player,
                         Some(&overworld),
                         fell_near_island,
-                        if fell_near_island { "fell off arena" } else { "left arena" },
+                        if fell_near_island {
+                            "fell off arena"
+                        } else {
+                            "left arena"
+                        },
                     );
                 }
             } else {

@@ -1124,12 +1124,81 @@ impl CommandExecutor for PvpLeaveExecutor {
     }
 }
 
+struct PvpSnapshotExecutor;
+impl CommandExecutor for PvpSnapshotExecutor {
+    fn execute(&self, context: &CommandContext) -> CommandExecutorResult {
+        if !context.source.has_permission("pumpkinpocket:command.admin") {
+            context.source.send_feedback(
+                TextComponent::text("§cOnly server operators can run /pvp snapshot."),
+                false,
+            );
+            return Ok(0);
+        }
+        let worlds = context.server().worlds.load();
+        let Some(overworld) = worlds
+            .iter()
+            .find(|w| w.dimension.minecraft_name == "minecraft:overworld")
+            .cloned()
+        else {
+            return Ok(0);
+        };
+        match POCKET.pvp_arena.capture_snapshot(&overworld) {
+            Ok(n) => {
+                context.source.send_feedback(
+                    TextComponent::text(format!(
+                        "§6§l[PvP Arena] §aCaptured arena snapshot ({n} blocks) for animated auto-regeneration!"
+                    )),
+                    true,
+                );
+                Ok(1)
+            }
+            Err(e) => {
+                context
+                    .source
+                    .send_feedback(TextComponent::text(format!("§c[PvP] {e}")), false);
+                Ok(0)
+            }
+        }
+    }
+}
+
+struct PvpRegenExecutor;
+impl CommandExecutor for PvpRegenExecutor {
+    fn execute(&self, context: &CommandContext) -> CommandExecutorResult {
+        if !context.source.has_permission("pumpkinpocket:command.admin") {
+            context.source.send_feedback(
+                TextComponent::text("§cOnly server operators can run /pvp regen."),
+                false,
+            );
+            return Ok(0);
+        }
+        let worlds = context.server().worlds.load();
+        let Some(overworld) = worlds
+            .iter()
+            .find(|w| w.dimension.minecraft_name == "minecraft:overworld")
+            .cloned()
+        else {
+            return Ok(0);
+        };
+        let queued = POCKET.pvp_arena.trigger_regen_now(&overworld);
+        context.source.send_feedback(
+            TextComponent::text(format!(
+                "§6§l[PvP Arena] §aQueued §e{queued} §amodified blocks for animated block-by-block regeneration!"
+            )),
+            true,
+        );
+        Ok(1)
+    }
+}
+
     dispatcher.register(
         command("pvp", "Enter or leave the Floating Sky PvP Arena (saves & restores Survival inventory).")
             .requires("pumpkinpocket:command.smp")
             .executes(PvpEnterExecutor)
             .then(literal("leave").executes(PvpLeaveExecutor))
-            .then(literal("exit").executes(PvpLeaveExecutor)),
+            .then(literal("exit").executes(PvpLeaveExecutor))
+            .then(literal("snapshot").executes(PvpSnapshotExecutor))
+            .then(literal("regen").executes(PvpRegenExecutor)),
     );
     dispatcher.register(
         command("leavepvp", "Leave the Floating Sky PvP Arena and restore your Survival inventory.")
