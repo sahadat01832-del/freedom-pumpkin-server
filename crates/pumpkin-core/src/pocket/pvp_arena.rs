@@ -124,7 +124,7 @@ impl ArenaSnapshot {
         }
         let mut buf = Vec::with_capacity(self.blocks.len() * 2);
         for &b in &self.blocks {
-            buf.extend_from_slice(&b.to_le_bytes());
+            buf.extend_from_slice(&b.as_u16().to_le_bytes());
         }
         f.write_all(&buf).map_err(|e| e.to_string())?;
         f.sync_all().map_err(|e| e.to_string())?;
@@ -157,7 +157,7 @@ impl ArenaSnapshot {
         f.read_exact(&mut raw).ok()?;
         let mut blocks = Vec::with_capacity(total);
         for chunk in raw.chunks_exact(2) {
-            blocks.push(u16::from_le_bytes([chunk[0], chunk[1]]));
+            blocks.push(BlockStateId::new_or_air(u16::from_le_bytes([chunk[0], chunk[1]])));
         }
         Some(Self {
             min_x,
@@ -287,7 +287,7 @@ impl PvpArenaManager {
                             loaded_count += 1;
                             st
                         }
-                        None => 0,
+                        None => BlockStateId::AIR,
                     };
                     blocks.push(id);
                 }
@@ -343,7 +343,7 @@ impl PvpArenaManager {
             if let Some(cur) = world.get_block_state_id_if_loaded(&pos)
                 && cur != orig
             {
-                if SHULKER_POSITIONS.contains(&(x, y, z)) && cur != 0 {
+                if SHULKER_POSITIONS.contains(&(x, y, z)) && cur != BlockStateId::AIR {
                     continue;
                 }
                 st.dirty.insert((x, y, z), (orig, now));
@@ -365,7 +365,7 @@ impl PvpArenaManager {
             drop(st);
             let center_loaded = world
                 .get_block_state_id_if_loaded(&BlockPos::new(220, 178, 0))
-                .is_some_and(|id| id != 0);
+                .is_some_and(|id| id != BlockStateId::AIR);
             if center_loaded {
                 let _ = self.capture_snapshot(world);
             }
@@ -389,7 +389,7 @@ impl PvpArenaManager {
                 if let Some(cur) = world.get_block_state_id_if_loaded(&pos) {
                     if cur != orig {
                         // Protect the 6 loot shulkers unless completely broken to air
-                        if !(SHULKER_POSITIONS.contains(&(x, y, z)) && cur != 0) {
+                        if !(SHULKER_POSITIONS.contains(&(x, y, z)) && cur != BlockStateId::AIR) {
                             st.dirty.entry((x, y, z)).or_insert((orig, now));
                         }
                     } else {
@@ -456,8 +456,8 @@ impl PvpArenaManager {
                 ppos,
                 Vector3::new(0.25, 0.25, 0.25),
                 0.02,
-                if orig == 0 { 3 } else { 5 },
-                if orig == 0 {
+                if orig == BlockStateId::AIR { 3 } else { 5 },
+                if orig == BlockStateId::AIR {
                     Particle::Cloud
                 } else {
                     Particle::EndRod
