@@ -21,7 +21,7 @@ pub mod voice;
 
 use std::path::PathBuf;
 use std::sync::{Arc, LazyLock, RwLock};
-use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU64, AtomicUsize, Ordering};
 
 use self::config::PocketConfig;
 use self::events::EventRuntime;
@@ -51,6 +51,10 @@ pub struct PocketRuntime {
     last_tick_us: AtomicU64,
     /// Tracks lowest online player Y so deep sections cull when players are on the surface.
     lowest_player_y: AtomicI32,
+    /// Cached hot-path mob limits (kept in sync with `config`) so the spawn
+    /// loop never clones the full config string/vec fields every chunk tick.
+    mob_cap_per_player: AtomicUsize,
+    global_entity_cap: AtomicUsize,
 }
 
 pub static POCKET: LazyLock<PocketRuntime> = LazyLock::new(PocketRuntime::init);
@@ -59,6 +63,8 @@ impl PocketRuntime {
     fn init() -> Self {
         let cfg = PocketConfig::load_or_create(&PathBuf::from(CONFIG_PATH));
         let events_dir = cfg.events_dir.clone();
+        let mob_cap = cfg.mob_cap_per_player;
+        let global_cap = cfg.global_entity_cap;
         let features_dir = cfg.features_dir.clone();
         Self {
             config: RwLock::new(cfg),
@@ -80,7 +86,19 @@ impl PocketRuntime {
             pregen: Arc::new(PregenController::default()),
             last_tick_us: AtomicU64::new(5_000),
             lowest_player_y: AtomicI32::new(64),
+            mob_cap_per_player: AtomicUsize::new(mob_cap),
+            global_entity_cap: AtomicUsize::new(global_cap),
         }
+    }
+
+    /// Per-player hostile mob cap (0 = use vanilla category cap).
+    pub fn mob_cap_per_player(&self) -> usize {
+        self.mob_cap_per_player.load(Ordering::Relaxed)
+    }
+
+    /// Global loaded-entity ceiling for natural spawning (0 = disabled).
+    pub fn global_entity_cap(&self) -> usize {
+        self.global_entity_cap.load(Ordering::Relaxed)
     }
 
     pub fn set_lowest_player_y(&self, y: i32) {
@@ -100,6 +118,10 @@ impl PocketRuntime {
 
     pub fn reload_config(&self) -> PocketConfig {
         let cfg = PocketConfig::load_or_create(&PathBuf::from(CONFIG_PATH));
+        self.mob_cap_per_player
+            .store(cfg.mob_cap_per_player, Ordering::Relaxed);
+        self.global_entity_cap
+            .store(cfg.global_entity_cap, Ordering::Relaxed);
         *self
             .config
             .write()
@@ -113,6 +135,10 @@ impl PocketRuntime {
 
     pub fn update_config(&self, cfg: PocketConfig) -> Result<(), String> {
         cfg.save(&PathBuf::from(CONFIG_PATH))?;
+        self.mob_cap_per_player
+            .store(cfg.mob_cap_per_player, Ordering::Relaxed);
+        self.global_entity_cap
+            .store(cfg.global_entity_cap, Ordering::Relaxed);
         *self
             .config
             .write()

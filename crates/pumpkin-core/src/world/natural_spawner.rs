@@ -73,7 +73,12 @@ impl MobCounts {
 
     #[inline]
     pub fn can_spawn(&self, category: &'static MobCategory) -> bool {
-        self.0[category.id].load(Relaxed) < category.max
+        self.can_spawn_with_cap(category, category.max)
+    }
+
+    #[inline]
+    pub fn can_spawn_with_cap(&self, category: &'static MobCategory, max: i32) -> bool {
+        self.0[category.id].load(Relaxed) < max
     }
 }
 
@@ -247,10 +252,22 @@ impl LocalMobCapCalculator {
         world: &World,
         chunk_pos: Vector2<i32>,
     ) -> bool {
+        self.can_spawn_with_cap(category, world, chunk_pos, category.max)
+    }
+
+    /// Local per-player cap. `max` lets the launcher's "Mob Cap Per Player"
+    /// setting lower the vanilla 70-monster cap instead of being ignored.
+    pub fn can_spawn_with_cap(
+        &self,
+        category: &'static MobCategory,
+        world: &World,
+        chunk_pos: Vector2<i32>,
+        max: i32,
+    ) -> bool {
         let players = self.get_players_near(world, chunk_pos);
         for &player in players.iter() {
             if let Some(count) = self.player_mob_counts.get(&player) {
-                if count.can_spawn(category) {
+                if count.can_spawn_with_cap(category, max) {
                     return true;
                 }
             } else {
@@ -479,8 +496,14 @@ impl SpawnState {
 
     #[inline]
     pub fn can_spawn_for_category_global(&self, category: &'static MobCategory) -> bool {
+        let pcfg_cap = crate::pocket::POCKET.mob_cap_per_player();
+        let cap = if pcfg_cap > 0 {
+            category.max.min(pcfg_cap as i32)
+        } else {
+            category.max
+        };
         self.mob_category_counts.0[category.id].load(Relaxed)
-            < category.max * self.spawnable_chunk_count / MAGIC_NUMBER
+            < cap * self.spawnable_chunk_count / MAGIC_NUMBER
     }
 
     pub fn can_spawn_for_category_local(
@@ -489,16 +512,19 @@ impl SpawnState {
         category: &'static MobCategory,
         chunk_pos: Vector2<i32>,
     ) -> bool {
-        let pcfg = crate::pocket::POCKET.cfg();
-        // Emergency OOM safety guard only (vanilla MobCategory caps govern normal spawning).
-        if pcfg.global_entity_cap > 0 {
-            let hard_cap = pcfg.global_entity_cap.max(600);
-            if world.entities.load().len() >= hard_cap {
-                return false;
-            }
+        // Hot path: read atomics instead of cloning the full PocketConfig per chunk/category.
+        let global_cap = crate::pocket::POCKET.global_entity_cap();
+        if global_cap > 0 && world.entities.load().len() >= global_cap {
+            return false;
         }
+        let per_player = crate::pocket::POCKET.mob_cap_per_player();
+        let cap = if per_player > 0 {
+            category.max.min(per_player as i32)
+        } else {
+            category.max
+        };
         self.local_mob_cap_calculator
-            .can_spawn(category, world, chunk_pos)
+            .can_spawn_with_cap(category, world, chunk_pos, cap)
     }
 
     pub fn can_spawn(
@@ -548,6 +574,31 @@ pub fn get_filtered_spawning_categories(
     ret
 }
 
+/// True for the PvP arena and the safe spawn town, where natural mob
+/// spawning is blocked so the arena stays clean and mob counts stay normal.
+fn is_spawn_protected_pos(world: &World, pos: &BlockPos) -> bool {
+    if world.dimension.minecraft_name != "minecraft:overworld" {
+        return false;
+    }
+    if crate::pocket::pvp_arena::PvpArenaManager::is_pos_in_arena(Vector3::new(
+        f64::from(pos.0.x),
+        f64::from(pos.0.y),
+        f64::from(pos.0.z),
+    )) {
+        return true;
+    }
+    let level = world.level_info.load();
+    if level.spawn_dimension == world.dimension.minecraft_name {
+        let dx = i64::from(level.spawn_x - pos.0.x);
+        let dz = i64::from(level.spawn_z - pos.0.z);
+        // 64-block safe town around world spawn (vanilla only protects 24).
+        if dx * dx + dz * dz < 64 * 64 {
+            return true;
+        }
+    }
+    false
+}
+
 pub fn spawn_for_chunk(
     world: &Arc<World>,
     chunk_pos: Vector2<i32>,
@@ -556,10 +607,19 @@ pub fn spawn_for_chunk(
     spawn_list: &Vec<&'static MobCategory>,
     is_thundering: bool,
 ) {
+    // Skip whole chunks that overlap the arena or spawn safe town.
+    if crate::pocket::pvp_arena::PvpArenaManager::is_chunk_spawn_protected(chunk_pos.x, chunk_pos.y)
+    {
+        return;
+    }
+    let center = BlockPos::new((chunk_pos.x << 4) + 8, 64, (chunk_pos.y << 4) + 8);
+    if is_spawn_protected_pos(world, &center) {
+        return;
+    }
     for category in spawn_list {
         if spawn_state.can_spawn_for_category_local(world, category, chunk_pos) {
             let random_pos = get_random_pos_within(world.min_y, &chunk_pos, chunk);
-            if random_pos.0.y > world.min_y {
+            if random_pos.0.y > world.min_y && !is_spawn_protected_pos(world, &random_pos) {
                 spawn_category_for_position(
                     category,
                     world,
@@ -1336,6 +1396,18 @@ fn is_burning_block(block: &Block, state: &BlockState) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mob_cap_override_caps_category_and_ignores_excess() {
+        let counts = MobCounts::default();
+        assert!(counts.can_spawn_with_cap(&MobCategory::MONSTER, 2));
+        counts.add(&MobCategory::MONSTER);
+        counts.add(&MobCategory::MONSTER);
+        assert!(!counts.can_spawn_with_cap(&MobCategory::MONSTER, 2));
+        assert!(counts.can_spawn_with_cap(&MobCategory::MONSTER, 3));
+        // Other categories keep their own independent counts.
+        assert!(counts.can_spawn_with_cap(&MobCategory::CREATURE, 1));
+    }
 
     #[tokio::test]
     async fn wolf_pack_uses_first_spawn_biome_before_chunk_load()

@@ -198,6 +198,9 @@ enum AgentTask {
         target_name: String,
         last_attack_tick: u64,
         strafe_dir: f64,
+        /// Cached chase path, refreshed every few ticks instead of running A* every tick.
+        path: VecDeque<GridPos>,
+        last_repath_tick: u64,
     },
     MineBlock {
         pos: BlockPos,
@@ -254,6 +257,9 @@ struct AgentState {
     instinct_rng: u64,
     /// Prevents repeated social gestures at the same player.
     last_social_tick: u64,
+    /// Smoothed head rotation, so the NPC turns like a player instead of snapping.
+    look_yaw: f32,
+    look_pitch: f32,
 }
 
 impl AgentState {
@@ -276,6 +282,8 @@ impl AgentState {
             home_pos: None,
             instinct_rng: 0x9E37_79B9_7F4A_7C15,
             last_social_tick: 0,
+            look_yaw: 0.0,
+            look_pitch: 0.0,
         }
     }
 
@@ -969,6 +977,16 @@ pub fn tick_npc_agents(server: &Arc<Server>) {
         step_agent_task(server, &tag, tick);
     }
 
+    // Idle NPCs calmly watch nearby players (10 Hz, cheap, human-like).
+    if tick % 10 == 0 {
+        for tag in &known_tags {
+            if start.elapsed() >= TICK_BUDGET {
+                break;
+            }
+            idle_look_at_nearest_player(server, tag);
+        }
+    }
+
     // Pure Free Will + Survival Instinct (runs every 40 ticks = 2.0s only when
     // AI relay is subscribed, 0% CPU when AI is OFF, bounded by TICK_BUDGET).
     if HAS_SUBSCRIBER.load(Ordering::Relaxed) && tick % 40 == 0 {
@@ -1250,7 +1268,7 @@ fn step_agent_instinct(server: &Arc<Server>, tag: &str, tick: u64) {
             if let Some(p) = near {
                 let ppos = p.living_entity.entity.pos.load();
                 let (yaw, pitch) = compute_look_angles(cur_pos, Vector3::new(ppos.x, ppos.y + EYE_HEIGHT_APPROX, ppos.z));
-                broadcast_rotation(&world, base, yaw, pitch);
+                broadcast_smooth_rotation(&world, base, tag, yaw, pitch);
                 if let Some(mannequin) = entity.cast_any().downcast_ref::<MannequinEntity>() {
                     let g = match tick % 3 {
                         0 => "wave",
@@ -1461,7 +1479,7 @@ fn step_agent_task(server: &Arc<Server>, tag: &str, tick: u64) {
                 cur_pos,
                 Vector3::new(ppos.x, ppos.y + EYE_HEIGHT_APPROX, ppos.z),
             );
-            broadcast_rotation(&world, base, yaw, pitch);
+            broadcast_smooth_rotation(&world, base, tag, yaw, pitch);
             if dist_sq > 2.6 * 2.6 {
                 if path.is_empty() || tick.saturating_sub(*last_repath_tick) >= FOLLOW_REPATH_TICKS {
                     *path = compute_path(&world, cur_pos, ppos).into();
@@ -1476,6 +1494,8 @@ fn step_agent_task(server: &Arc<Server>, tag: &str, tick: u64) {
             target_name,
             last_attack_tick,
             strafe_dir,
+            path,
+            last_repath_tick,
         } => {
             let target_lc = target_name.trim().to_ascii_lowercase();
             let mob_mode = is_mob_target_selector(&target_lc);
@@ -1514,7 +1534,7 @@ fn step_agent_task(server: &Arc<Server>, tag: &str, tick: u64) {
                 cur_pos,
                 Vector3::new(tpos.x, tpos.y + EYE_HEIGHT_APPROX * 0.7, tpos.z),
             );
-            broadcast_rotation(&world, base, yaw, pitch);
+            broadcast_smooth_rotation(&world, base, tag, yaw, pitch);
 
             // Auto-retreat + eat if HP is low (< 25%)
             if let Some(living) = entity.get_living_entity() {
@@ -1535,8 +1555,12 @@ fn step_agent_task(server: &Arc<Server>, tag: &str, tick: u64) {
 
             let dsq = dist_sq(cur_pos, tpos);
             if dsq > MELEE_RANGE_SQ {
-                let mut chase_path: VecDeque<GridPos> = compute_path(&world, cur_pos, tpos).into();
-                advance_along_path(&world, entity.as_ref(), cur_pos, tpos, 0.34, &mut chase_path);
+                // Cache the chase path; re-running A* every single tick caused combat lag.
+                if path.is_empty() || tick.saturating_sub(*last_repath_tick) >= 8 {
+                    *path = compute_path(&world, cur_pos, tpos).into();
+                    *last_repath_tick = tick;
+                }
+                advance_along_path(&world, entity.as_ref(), cur_pos, tpos, 0.34, path);
             } else {
                 // Lightweight strafe step + swing + melee hit on cooldown.
                 let dx = tpos.x - cur_pos.x;
@@ -1603,7 +1627,7 @@ fn step_agent_task(server: &Arc<Server>, tag: &str, tick: u64) {
                 f64::from(pos.0.z) + 0.5,
             );
             let (yaw, pitch) = compute_look_angles(cur_pos, target_vec);
-            broadcast_rotation(&world, base, yaw, pitch);
+            broadcast_smooth_rotation(&world, base, tag, yaw, pitch);
             if dist_sq(cur_pos, target_vec) > REACH_DIST_SQ {
                 advance_along_path(&world, entity.as_ref(), cur_pos, target_vec, 0.28, path);
             } else {
@@ -1676,7 +1700,7 @@ fn step_agent_task(server: &Arc<Server>, tag: &str, tick: u64) {
                 f64::from(pos.0.z) + 0.5,
             );
             let (yaw, pitch) = compute_look_angles(cur_pos, target_vec);
-            broadcast_rotation(&world, base, yaw, pitch);
+            broadcast_smooth_rotation(&world, base, tag, yaw, pitch);
             if dist_sq(cur_pos, target_vec) > REACH_DIST_SQ {
                 if path.is_empty() {
                     *path = compute_path_to_block(&world, cur_pos, pos).into();
@@ -1771,7 +1795,7 @@ fn step_agent_task(server: &Arc<Server>, tag: &str, tick: u64) {
                 f64::from(pos.0.z) + 0.5,
             );
             let (yaw, pitch) = compute_look_angles(cur_pos, target_vec);
-            broadcast_rotation(&world, base, yaw, pitch);
+            broadcast_smooth_rotation(&world, base, tag, yaw, pitch);
             if dist_sq(cur_pos, target_vec) > REACH_DIST_SQ {
                 advance_along_path(&world, entity.as_ref(), cur_pos, target_vec, 0.28, path);
             } else {
@@ -1814,7 +1838,7 @@ fn step_agent_task(server: &Arc<Server>, tag: &str, tick: u64) {
                         f64::from(step.z) + 0.5,
                     );
                     let (yaw, pitch) = compute_look_angles(cur_pos, target_vec);
-                    broadcast_rotation(&world, base, yaw, pitch);
+                    broadcast_smooth_rotation(&world, base, tag, yaw, pitch);
                     if dist_sq(cur_pos, target_vec) > REACH_DIST_SQ {
                         if path.is_empty() {
                             *path = compute_path(&world, cur_pos, target_vec).into();
@@ -2184,6 +2208,8 @@ fn handle_command(server: &Arc<Server>, cmd: &NpcCommand, peer: SocketAddr) -> N
                     target_name: target_name.to_owned(),
                     last_attack_tick: 0,
                     strafe_dir: 1.0,
+                    path: VecDeque::new(),
+                    last_repath_tick: 0,
                 }),
             );
             let mut ack = NpcAck::ok(cmd_name, Some(uuid_str));
@@ -4246,6 +4272,77 @@ fn find_target_entity(
     None
 }
 
+fn angle_delta_deg(target: f32, current: f32) -> f32 {
+    let mut d = (target - current) % 360.0;
+    if d > 180.0 {
+        d -= 360.0;
+    }
+    if d < -180.0 {
+        d += 360.0;
+    }
+    d
+}
+
+/// Human-like head turn: rotates toward the target at most ~14°/tick (yaw) and
+/// ~8°/tick (pitch) instead of snapping instantly to the target angle.
+fn broadcast_smooth_rotation(
+    world: &World,
+    base: &crate::entity::Entity,
+    tag: &str,
+    target_yaw: f32,
+    target_pitch: f32,
+) {
+    let (yaw, pitch) = if let Ok(mut state) = HOOK_STATE.lock() {
+        if let Some(a) = state.agents.get_mut(tag) {
+            let dy = angle_delta_deg(target_yaw, a.look_yaw).clamp(-14.0, 14.0);
+            let dp = (target_pitch - a.look_pitch).clamp(-8.0, 8.0);
+            a.look_yaw = (a.look_yaw + dy).rem_euclid(360.0);
+            a.look_pitch = (a.look_pitch + dp).clamp(-90.0, 90.0);
+            (a.look_yaw, a.look_pitch)
+        } else {
+            (target_yaw, target_pitch)
+        }
+    } else {
+        (target_yaw, target_pitch)
+    };
+    broadcast_rotation(world, base, yaw, pitch);
+}
+
+/// Idle NPCs calmly look at the closest nearby player (called at 10 Hz).
+fn idle_look_at_nearest_player(server: &Arc<Server>, tag: &str) {
+    let Some((world, entity)) = find_entity_by_tag(server, tag) else {
+        return;
+    };
+    let base = entity.get_entity();
+    let busy = HOOK_STATE
+        .lock()
+        .ok()
+        .and_then(|s| s.agents.get(tag).map(|a| a.task.is_some()))
+        .unwrap_or(true);
+    if busy {
+        return;
+    }
+    let cur = base.pos.load();
+    let mut best: Option<(f64, Vector3<f64>)> = None;
+    for p in server.get_all_players() {
+        if p.world().dimension.minecraft_name != world.dimension.minecraft_name {
+            continue;
+        }
+        let ppos = p.living_entity.entity.pos.load();
+        let d = horizontal_dist_sq(cur, ppos);
+        if d <= 7.0 * 7.0 && best.is_none_or(|(bd, _)| d < bd) {
+            best = Some((d, ppos));
+        }
+    }
+    if let Some((_, ppos)) = best {
+        let (yaw, pitch) = compute_look_angles(
+            cur,
+            Vector3::new(ppos.x, ppos.y + EYE_HEIGHT_APPROX, ppos.z),
+        );
+        broadcast_smooth_rotation(&world, base, tag, yaw, pitch);
+    }
+}
+
 fn broadcast_rotation(world: &World, base: &crate::entity::Entity, yaw: f32, pitch: f32) {
     base.set_rotation(yaw, pitch);
     let yaw_p = pack_degrees(yaw);
@@ -4265,6 +4362,13 @@ fn broadcast_rotation(world: &World, base: &crate::entity::Entity, yaw: f32, pit
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn smooth_turn_takes_shortest_angle_path() {
+        assert!((angle_delta_deg(350.0, 10.0) + 20.0).abs() < 1e-4);
+        assert!((angle_delta_deg(10.0, 350.0) - 20.0).abs() < 1e-4);
+        assert!((angle_delta_deg(180.0, 0.0) - 180.0).abs() < 1e-4);
+    }
 
     #[test]
     fn rejects_non_loopback_bind_addr() {

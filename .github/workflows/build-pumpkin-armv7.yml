@@ -1,4 +1,4 @@
-name: Build Pumpkin Server (armv7-linux-androideabi)
+name: Build Pumpkin Native Engines (Android)
 
 on:
   push:
@@ -9,14 +9,14 @@ permissions:
   contents: write
 
 concurrency:
-  group: pumpkin-armv7-${{ github.ref }}
+  group: pumpkin-native-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
   build-armv7:
-    name: Build pumpkin-server (armv7, no-WASM)
+    name: Build libpumpkin.so (armeabi-v7a, no-WASM)
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 120
     steps:
       - name: Free runner disk space
         run: |
@@ -62,7 +62,7 @@ jobs:
           rustc --version
           cargo --version
 
-      - name: Cross-compile pumpkin-server (armv7-linux-androideabi, no-WASM)
+      - name: Cross-compile libpumpkin.so (armv7-linux-androideabi, no-WASM)
         env:
           ANDROID_API: '26'
           CARGO_BUILD_JOBS: '4'
@@ -101,19 +101,148 @@ jobs:
           test -s "$bin"
           "$toolchain_bin/llvm-readelf" -h "$bin" | grep -q "Machine:.*ARM"
           mkdir -p dist
-          cp -f "$bin" dist/pumpkin-server
-          "$toolchain_bin/llvm-strip" --strip-debug dist/pumpkin-server
-          chmod 755 dist/pumpkin-server
-          sha256sum dist/pumpkin-server > dist/pumpkin-server.sha256
-          ls -lh dist/pumpkin-server
-          cat dist/pumpkin-server.sha256
+          cp -f "$bin" dist/libpumpkin-armeabi-v7a.so
+          "$toolchain_bin/llvm-strip" --strip-debug dist/libpumpkin-armeabi-v7a.so
+          chmod 755 dist/libpumpkin-armeabi-v7a.so
+          sha256sum dist/libpumpkin-armeabi-v7a.so > dist/libpumpkin-armeabi-v7a.so.sha256
+          ls -lh dist/libpumpkin-armeabi-v7a.so
+          cat dist/libpumpkin-armeabi-v7a.so.sha256
 
-      - name: Upload pumpkin-server artifact
+      - name: Upload armeabi-v7a artifact
         uses: actions/upload-artifact@v4
         with:
-          name: pumpkin-server-armv7
-          path: |
-            dist/pumpkin-server
-            dist/pumpkin-server.sha256
+          name: libpumpkin-armeabi-v7a
+          path: dist/libpumpkin-armeabi-v7a.so*
           if-no-files-found: error
           retention-days: 30
+
+  build-arm64:
+    name: Build libpumpkin.so (arm64-v8a, full features)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - name: Free runner disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost /usr/local/graalvm || true
+          df -h
+
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Android NDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: 'ndk;28.2.13676358'
+
+      - name: Install build tools (cmake, ninja, protobuf-compiler)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake ninja-build clang pkg-config
+
+      - name: Cache Cargo registry and git deps
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: cargo-deps-pumpkin-arm64-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: |
+            cargo-deps-pumpkin-arm64-
+
+      - name: Set up Rust toolchain (stable + aarch64-linux-android)
+        run: |
+          set -euo pipefail
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.cargo/bin:$PATH"
+          fi
+          rustup toolchain install stable --profile minimal --target aarch64-linux-android
+          rustup default stable
+          rustup target add aarch64-linux-android
+          rustc --version
+          cargo --version
+
+      - name: Cross-compile libpumpkin.so (aarch64-linux-android, full features)
+        env:
+          ANDROID_API: '26'
+          CARGO_BUILD_JOBS: '2'
+          CARGO_PROFILE_RELEASE_LTO: 'thin'
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
+          AWS_LC_SYS_CMAKE_BUILDER: '1'
+        run: |
+          set -euo pipefail
+          sdk="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$HOME/Android/Sdk}}"
+          ndk="$sdk/ndk/28.2.13676358"
+          if [ ! -d "$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin" ]; then
+            ndk="$(find "$sdk/ndk" -maxdepth 1 -mindepth 1 -type d | sort -V | tail -n 1)"
+          fi
+          toolchain_bin="$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          clang="$toolchain_bin/aarch64-linux-android${ANDROID_API}-clang"
+          test -x "$clang"
+          tmpdir="$(mktemp -d)"
+          wrapper="$tmpdir/pumpkin-android-toolchain.cmake"
+          cat > "$wrapper" <<EOF
+          set(ANDROID_ABI "arm64-v8a" CACHE STRING "Target ABI" FORCE)
+          set(ANDROID_PLATFORM "android-${ANDROID_API}" CACHE STRING "Target API" FORCE)
+          include("${ndk}/build/cmake/android.toolchain.cmake")
+          EOF
+          export ANDROID_NDK_HOME="$ndk" ANDROID_NDK_ROOT="$ndk" ANDROID_NDK="$ndk"
+          unset CMAKE_TOOLCHAIN_FILE ANDROID_ABI ANDROID_PLATFORM
+          export CMAKE_TOOLCHAIN_FILE_aarch64_linux_android="$wrapper"
+          export CC_aarch64_linux_android="$clang"
+          export CXX_aarch64_linux_android="${toolchain_bin}/aarch64-linux-android${ANDROID_API}-clang++"
+          export AR_aarch64_linux_android="${toolchain_bin}/llvm-ar"
+          export RANLIB_aarch64_linux_android="${toolchain_bin}/llvm-ranlib"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$clang"
+
+          cargo build --release --target aarch64-linux-android --bin pumpkin
+
+          bin="target/aarch64-linux-android/release/pumpkin"
+          test -s "$bin"
+          "$toolchain_bin/llvm-readelf" -h "$bin" | grep -q "Machine:.*AArch64"
+          mkdir -p dist
+          cp -f "$bin" dist/libpumpkin-arm64-v8a.so
+          "$toolchain_bin/llvm-strip" --strip-debug dist/libpumpkin-arm64-v8a.so
+          chmod 755 dist/libpumpkin-arm64-v8a.so
+          sha256sum dist/libpumpkin-arm64-v8a.so > dist/libpumpkin-arm64-v8a.so.sha256
+          ls -lh dist/libpumpkin-arm64-v8a.so
+          cat dist/libpumpkin-arm64-v8a.so.sha256
+
+      - name: Upload arm64-v8a artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: libpumpkin-arm64-v8a
+          path: dist/libpumpkin-arm64-v8a.so*
+          if-no-files-found: error
+          retention-days: 30
+
+  publish:
+    name: Publish native-v0.4.3 release
+    needs: [build-armv7, build-arm64]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download built engines
+        uses: actions/download-artifact@v4
+        with:
+          path: dl
+
+      - name: Publish release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          cp -f dl/libpumpkin-armeabi-v7a/libpumpkin-armeabi-v7a.so* out/
+          cp -f dl/libpumpkin-arm64-v8a/libpumpkin-arm64-v8a.so* out/
+          ls -lh out
+          if ! gh release view native-v0.4.3 >/dev/null 2>&1; then
+            gh release create native-v0.4.3 \
+              --title "Pumpkin Native Engines v0.4.3" \
+              --notes "Armv7 (no-WASM) and arm64 (full) libpumpkin.so built from source with pocket spawn caps, arena mob protection/cleanup, and smoother Chisa AI." \
+              --latest=false
+          fi
+          gh release upload native-v0.4.3 out/* --clobber

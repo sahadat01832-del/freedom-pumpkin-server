@@ -90,8 +90,8 @@ impl Default for PocketConfig {
 
             ear_enabled: false,
             ear_activation_range: 32.0,
-            mob_cap_per_player: 70,
-            global_entity_cap: 800,
+            mob_cap_per_player: 24,
+            global_entity_cap: 250,
             world_border_radius: 2000,
 
             pregen_dimension: "overworld".to_string(),

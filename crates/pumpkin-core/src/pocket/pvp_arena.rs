@@ -506,6 +506,17 @@ impl PvpArenaManager {
             && pos.z <= ARENA_MAX_Z
     }
 
+    /// Arena chunk footprint plus a 2-chunk margin, so natural spawning never
+    /// fills the floating arena island with mobs.
+    #[must_use]
+    pub fn is_chunk_spawn_protected(chunk_x: i32, chunk_z: i32) -> bool {
+        const MIN_CX: i32 = (ARENA_MIN_X as i32 - 24) >> 4;
+        const MAX_CX: i32 = (ARENA_MAX_X as i32 + 24) >> 4;
+        const MIN_CZ: i32 = (ARENA_MIN_Z as i32 - 24) >> 4;
+        const MAX_CZ: i32 = (ARENA_MAX_Z as i32 + 24) >> 4;
+        (MIN_CX..=MAX_CX).contains(&chunk_x) && (MIN_CZ..=MAX_CZ).contains(&chunk_z)
+    }
+
     #[must_use]
     pub fn is_protected_shulker(pos: &BlockPos) -> bool {
         SHULKER_POSITIONS.contains(&(pos.0.x, pos.0.y, pos.0.z))
@@ -859,6 +870,21 @@ impl PvpArenaManager {
         }
     }
 
+    /// Removes mobs inside the arena while no player is fighting there. Natural spawning
+    /// is already blocked in these chunks; this clears leftovers from earlier spawns.
+    fn despawn_arena_mobs(world: &World) {
+        let entities = world.entities.load();
+        for entity in entities.iter() {
+            if entity.get_mob().is_none() {
+                continue;
+            }
+            if !Self::is_pos_in_arena(entity.get_entity().pos.load()) {
+                continue;
+            }
+            world.remove_entity(entity.as_ref());
+        }
+    }
+
     /// Ticked every server tick:
     /// - Every 4 ticks (200ms): runs lightweight animated block-by-block regeneration
     /// - Every 5 ticks (250ms): runs portal AABB & arena exit checks
@@ -866,7 +892,9 @@ impl PvpArenaManager {
         let tick = self.tick_counter.fetch_add(1, Ordering::Relaxed);
         let run_regen = tick % 4 == 0;
         let run_portals = tick % 5 == 0;
-        if !run_regen && !run_portals {
+        // Every 4 seconds, clear mobs left inside an empty arena so they never pile up.
+        let run_cleanup = tick % 80 == 0;
+        if !run_regen && !run_portals && !run_cleanup {
             return;
         }
         let worlds = server.worlds.load();
@@ -885,6 +913,9 @@ impl PvpArenaManager {
 
         if run_regen {
             self.tick_animated_regen(&overworld, arena_has_players);
+        }
+        if run_cleanup && !arena_has_players {
+            Self::despawn_arena_mobs(&overworld);
         }
 
         if !run_portals {
@@ -1061,6 +1092,17 @@ mod tests {
         mgr.pending_arena_respawn.lock().unwrap().remove(&pid);
         assert!(!mgr.has_pending_respawn(pid));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn arena_chunks_are_protected_from_natural_spawns() {
+        // Arena spans roughly chunk x 10..17, z -4..3; a 24-block margin is added.
+        assert!(PvpArenaManager::is_chunk_spawn_protected(13, 0));
+        assert!(PvpArenaManager::is_chunk_spawn_protected(9, -5));
+        assert!(PvpArenaManager::is_chunk_spawn_protected(18, 4));
+        assert!(!PvpArenaManager::is_chunk_spawn_protected(0, 0));
+        assert!(!PvpArenaManager::is_chunk_spawn_protected(19, 0));
+        assert!(!PvpArenaManager::is_chunk_spawn_protected(13, 5));
     }
 
     #[test]
