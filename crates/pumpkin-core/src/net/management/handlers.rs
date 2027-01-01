@@ -1347,11 +1347,12 @@ async fn execute_method(
         }
         "pocket:cmd" => {
             let command: String = parse_param(params, "command")?;
-            let clean = command.trim().trim_start_matches('/').to_string();
+            let trimmed = command.trim();
+            let clean = trimmed.strip_prefix('/').unwrap_or(trimmed).to_string();
             let dispatcher = server.command_dispatcher.load();
             let source = crate::command::CommandSender::Console.into_source(server);
-            let result = dispatcher.handle_command(&source, &clean);
-            Ok(json!({ "ok": true, "command": clean, "result": format!("{result:?}") }))
+            let result = dispatcher.handle_command_result(&source, &clean);
+            Ok(json!({ "ok": result.is_ok(), "command": clean, "result": format!("{result:?}") }))
         }
         "pocket:logs" => {
             let lines_limit: usize = parse_param::<usize>(params, "lines").unwrap_or(50).clamp(1, 500);

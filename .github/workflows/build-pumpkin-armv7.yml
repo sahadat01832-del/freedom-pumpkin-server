@@ -227,7 +227,7 @@ jobs:
           retention-days: 30
 
   publish:
-    name: Publish native-v0.4.3 release
+    name: Publish native-v0.4.4 release
     needs: [build-armv7, build-arm64]
     runs-on: ubuntu-24.04
     steps:
@@ -246,10 +246,10 @@ jobs:
           cp -f dl/libpumpkin-armeabi-v7a/libpumpkin-armeabi-v7a.so* out/
           cp -f dl/libpumpkin-arm64-v8a/libpumpkin-arm64-v8a.so* out/
           ls -lh out
-          if ! gh release view native-v0.4.3 >/dev/null 2>&1; then
-            gh release create native-v0.4.3 \
-              --title "Pumpkin Native Engines v0.4.3" \
+          if ! gh release view native-v0.4.4 >/dev/null 2>&1; then
+            gh release create native-v0.4.4 \
+              --title "Pumpkin Native Engines v0.4.4" \
               --notes "Armv7 (no-WASM) and arm64 (full) libpumpkin.so built from source with pocket spawn caps, arena mob protection/cleanup, and smoother Chisa AI." \
               --latest=false
           fi
-          gh release upload native-v0.4.3 out/* --clobber
+          gh release upload native-v0.4.4 out/* --clobber

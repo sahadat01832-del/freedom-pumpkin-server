@@ -512,7 +512,17 @@ impl<S: CommandSource> CommandDispatcher<S> {
     ///
     /// If the input starts with one slash (`/`), it is removed
     /// inside the call itself.
-    pub fn handle_command<'a>(&'a self, source: &S, mut input: &'a str) {
+    pub fn handle_command<'a>(&'a self, source: &S, input: &'a str) {
+        let _ = self.handle_command_result(source, input);
+    }
+
+    /// Executes a command while preserving its `Result<i32, CommandSyntaxError>`
+    /// (sending errors to `source` exactly like [`Self::handle_command`]).
+    pub fn handle_command_result<'a>(
+        &'a self,
+        source: &S,
+        mut input: &'a str,
+    ) -> Result<i32, CommandSyntaxError> {
         // If input starts with '/', but the command with that leading slash is NOT
         // registered, while the stripped command IS registered (or if it's an unknown command
         // starting with a single slash, e.g. from console input), strip one leading slash.
@@ -533,15 +543,17 @@ impl<S: CommandSource> CommandDispatcher<S> {
         // before either dispatcher gets a chance to run it.
         if self.is_disabled(Self::command_name(input)) {
             let reader = StringReader::new(input);
-            Self::send_error_to_source(source, Self::unknown_command_error(&reader), input);
-            return;
+            let err = Self::unknown_command_error(&reader);
+            Self::send_error_to_source(source, err.clone(), input);
+            return Err(err);
         }
 
         let output = self.execute_input(input, source);
 
-        if let Err(error) = output {
-            Self::send_error_to_source(source, error, input);
+        if let Err(ref error) = output {
+            Self::send_error_to_source(source, error.clone(), input);
         }
+        output
     }
 
     /// Sends a command error to the provided source.
@@ -1320,5 +1332,59 @@ mod test {
         assert_eq!(dispatcher.execute_input("//set", &source), Ok(42));
         // Execution via /set alias (as sent by Java client for //set)
         assert_eq!(dispatcher.execute_input("/set", &source), Ok(42));
+    }
+
+    #[test]
+    fn handle_command_result_reports_errors_and_sends_one_message() {
+        #[derive(Clone)]
+        struct RecordingSource {
+            messages: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        }
+
+        impl RecordingSource {
+            fn new() -> Self {
+                Self {
+                    messages: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                }
+            }
+
+            fn message_count(&self) -> usize {
+                self.messages.load(std::sync::atomic::Ordering::SeqCst)
+            }
+        }
+
+        impl CommandSource for RecordingSource {
+            fn send_message(&self, _message: TextComponent) {
+                self.messages
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+
+            fn send_error(&self, _error: TextComponent) {}
+        }
+
+        let mut dispatcher = CommandDispatcher::<RecordingSource>::new();
+        let executor: fn(&CommandContext<RecordingSource>) -> CommandExecutorResult = |_| Ok(1);
+        dispatcher
+            .register(CommandArgumentBuilder::new("simple", "A simple command").executes(executor));
+
+        // Valid command: Ok with the executor's count, no error sent.
+        let source = RecordingSource::new();
+        assert_eq!(dispatcher.handle_command_result(&source, "simple"), Ok(1));
+        assert_eq!(source.message_count(), 0);
+
+        // Unknown command: Err, exactly one error message sent to the source.
+        let result = dispatcher.handle_command_result(&source, "nope");
+        assert!(result.is_err_and(|error| error.error_type == &DISPATCHER_UNKNOWN_COMMAND));
+        assert_eq!(source.message_count(), 1);
+
+        // Disabled command: Err, exactly one more error message.
+        dispatcher.disable_command("simple");
+        let result = dispatcher.handle_command_result(&source, "simple");
+        assert!(result.is_err_and(|error| error.error_type == &DISPATCHER_UNKNOWN_COMMAND));
+        assert_eq!(source.message_count(), 2);
+
+        // The `handle_command` wrapper keeps the same send-error behaviour.
+        dispatcher.handle_command(&source, "nope");
+        assert_eq!(source.message_count(), 3);
     }
 }
