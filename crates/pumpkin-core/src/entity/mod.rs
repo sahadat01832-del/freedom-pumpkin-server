@@ -297,6 +297,9 @@ pub const fn entity_type_to_bedrock_identifier(entity_type: &EntityType) -> &'st
         "minecraft:eye_of_ender_signal"
     } else if entity_type.id == EntityType::ZOMBIE_VILLAGER.id {
         "minecraft:zombie_villager_v2"
+    } else if entity_type.id == EntityType::MANNEQUIN.id {
+        // Bedrock has no mannequin entity; use a safe humanoid stand-in.
+        "armor_stand"
     } else if entity_type.boat.is_some() {
         if crate::entity::vehicle::boat::is_chest_boat(entity_type) {
             "minecraft:chest_boat"
@@ -8080,6 +8083,10 @@ mod tests {
             "minecraft:chest_boat"
         );
         assert_eq!(entity_type_to_bedrock_identifier(&EntityType::COW), "cow");
+        assert_eq!(
+            entity_type_to_bedrock_identifier(&EntityType::MANNEQUIN),
+            "armor_stand"
+        );
     }
 
     #[tokio::test]

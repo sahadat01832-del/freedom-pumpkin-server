@@ -46,8 +46,18 @@ pub fn add_entity_from_current(
     let spawn_entity =
         CSpawnEntity::read_packet_data(raw_payload, &pumpkin_data::packet::CURRENT_MC_VERSION)
             .ok()?;
-    let entity_type_id = spawn_entity.r#type.0 as u16;
-    entity_data::track_spawn(spawn_entity.entity_id.0, entity_type_id);
+    let current_type_id = spawn_entity.r#type.0 as u16;
+    entity_data::track_spawn(spawn_entity.entity_id.0, current_type_id);
+    // `mannequin` is only known to 1.21.9+ clients. Older Java clients would
+    // read its entity id as another type (or crash on the metadata), so spawn
+    // a universal humanoid stand-in instead; MannequinEntity stays server-side.
+    let mannequin_fallback = current_type_id == EntityType::MANNEQUIN.id
+        && version < JavaMinecraftVersion::V_1_21_9;
+    let entity_type_id = if mannequin_fallback {
+        EntityType::ARMOR_STAND.id
+    } else {
+        current_type_id
+    };
     let format = SpawnFormat::of(version);
 
     if version < JavaMinecraftVersion::V_1_20_2 && entity_type_id == EntityType::PLAYER.id {
@@ -652,6 +662,38 @@ mod tests {
         // On the floor
         assert!(frame(1, JavaMinecraftVersion::V_1_13).is_some());
         assert_eq!(frame(1, JavaMinecraftVersion::V_1_12_2), None);
+    }
+
+    #[test]
+    fn mannequin_spawns_as_armor_stand_before_1_21_9() {
+        use crate::remap::entity_id_remap::remap_entity_id_for_version;
+        let mut current = Vec::new();
+        CSpawnEntity::new(
+            VarInt(41),
+            uuid::Uuid::nil(),
+            VarInt(i32::from(EntityType::MANNEQUIN.id)),
+            Vector3::new(3.5, 65.0, 43.5),
+            0.0,
+            0.0,
+            0.0,
+            VarInt(0),
+            Vector3::new(0.0, 0.0, 0.0),
+        )
+        .write_packet_data(&mut current, &pumpkin_data::packet::CURRENT_MC_VERSION)
+        .unwrap();
+        for version in [JavaMinecraftVersion::V_1_21_4, JavaMinecraftVersion::V_1_21_7] {
+            let (id, payload) = add_entity_from_current(&current, version).unwrap();
+            assert_eq!(id, ids::clientbound::play::ADD_ENTITY.to_id(version));
+            let mut read = payload.as_slice();
+            assert_eq!(read.get_var_int().unwrap().0, 41);
+            read.get_uuid().unwrap();
+            let kind = read.get_var_int().unwrap().0 as u16;
+            assert_eq!(
+                kind,
+                remap_entity_id_for_version(EntityType::ARMOR_STAND.id, version),
+                "{version}"
+            );
+        }
     }
 
     #[test]

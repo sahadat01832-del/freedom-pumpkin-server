@@ -615,6 +615,19 @@ pub fn set_entity_data_from_current(
         if write_value(serializer, &mut payload, version, &mut value).is_none() {
             break;
         }
+        // Mannequin-only tracked fields are not part of older entity tables and
+        // their serializers (profile/humanoid arm) can collide with other fields
+        // on the fallback entity. Drop them unconditionally before 1.21.9.
+        if name == "mannequin"
+            && version < JavaMinecraftVersion::V_1_21_9
+            && (index == tracked_data::mannequin::DATA_PLAYER_MAIN_HAND.id.0
+                || index == tracked_data::mannequin::DATA_PLAYER_MODE_CUSTOMISATION.id.0
+                || index == tracked_data::mannequin::DATA_PROFILE.id.0
+                || index == tracked_data::mannequin::DATA_IMMOVABLE.id.0
+                || index == tracked_data::mannequin::DATA_DESCRIPTION.id.0)
+        {
+            continue;
+        }
         adjust_meaning(name, index, version, &mut value);
         if let Some(fields) = watcher {
             if let Some(field) = field_at(fields, name, index).flatten() {
@@ -803,6 +816,24 @@ mod tests {
             assert_eq!(
                 translated(entity, &health, version),
                 [7, 2, 0x41, 0x20, 0, 0, u8::MAX]
+            );
+        }
+    }
+
+    #[test]
+    fn mannequin_only_fields_are_stripped_before_1_21_9() {
+        use tracked_data::mannequin;
+        let entries = [
+            (mannequin::DATA_PLAYER_MAIN_HAND.id.0, MetaDataType::HUMANOID_ARM, vec![1]),
+            (mannequin::DATA_PLAYER_MODE_CUSTOMISATION.id.0, MetaDataType::BYTE, vec![0x7F]),
+            (mannequin::DATA_IMMOVABLE.id.0, MetaDataType::BOOLEAN, vec![1]),
+            (mannequin::DATA_DESCRIPTION.id.0, MetaDataType::OPTIONAL_COMPONENT, vec![0]),
+        ];
+        for version in [JavaMinecraftVersion::V_1_21_4, JavaMinecraftVersion::V_1_21_7] {
+            assert_eq!(
+                translated(&EntityType::MANNEQUIN, &entries, version),
+                [u8::MAX],
+                "{version:?}"
             );
         }
     }

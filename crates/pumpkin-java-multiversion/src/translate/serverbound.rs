@@ -769,6 +769,29 @@ mod tests {
     }
 
     #[test]
+    fn interact_with_mannequin_fallback_entity_reaches_server_before_1_21_9() {
+        // Entity 41 (Chisa), interact (0), main hand (1), not sneaking.
+        let client = [41, 0, 1, 0];
+        for version in [
+            JavaMinecraftVersion::V_1_21_4,
+            JavaMinecraftVersion::V_1_21_7,
+        ] {
+            let out = play_to_current(play::INTERACT.current(), &client, version, || {
+                (0.0, 0.0)
+            })
+            .expect("interact should translate");
+            let read = SInteract::read(
+                &mut out.as_slice(),
+                &pumpkin_data::packet::CURRENT_MC_VERSION,
+            )
+            .unwrap();
+            assert_eq!(read.entity_id, VarInt(41));
+            assert_eq!(read.hand, Some(VarInt(1)));
+            assert!(!read.sneaking);
+        }
+    }
+
+    #[test]
     fn interact_at_becomes_interact() {
         let mut client = vec![5, 2];
         for value in [0.5f32, 1.0, -0.25] {
