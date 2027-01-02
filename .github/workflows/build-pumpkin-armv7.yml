@@ -39,7 +39,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends cmake ninja-build clang pkg-config
 
       - name: Cache Cargo registry and git deps
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
@@ -145,7 +145,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends cmake ninja-build clang pkg-config
 
       - name: Cache Cargo registry and git deps
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
