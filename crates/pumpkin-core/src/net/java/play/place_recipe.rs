@@ -345,7 +345,7 @@ fn send_ghost_recipe(
         display_bytes: &display_bytes,
     };
     let mut buf = Vec::with_capacity(display_bytes.len() + 16);
-    if client.write_packet(&pkt, &mut buf).is_ok() {
+    if JavaClient::write_packet(&pkt, &mut buf).is_ok() {
         client.try_enqueue_packet(bytes::Bytes::from(buf));
     }
 }
