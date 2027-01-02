@@ -45,6 +45,7 @@ impl CommandExecutor for GiveExecutor {
                 }
                 remaining -= take;
             }
+            target.sync_inventory_to_client();
         }
 
         let item_name = item.registry_key;

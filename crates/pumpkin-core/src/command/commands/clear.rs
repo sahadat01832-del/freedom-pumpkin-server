@@ -42,6 +42,7 @@ const MAX_NO_CLEAR_BUT_SIMULATE: i32 = 0;
 fn clear_player(target: &Player, item: &ItemPredicate, max: i32) -> i32 {
     let inventory = target.inventory();
     let mut count: i32 = 0;
+    let simulate = max == MAX_NO_CLEAR_BUT_SIMULATE;
     let mut max: i32 = max;
     let mut is_done: bool = false;
 
@@ -69,6 +70,10 @@ fn clear_player(target: &Player, item: &ItemPredicate, max: i32) -> i32 {
                 break;
             }
         }
+    }
+
+    if !simulate && count > 0 {
+        target.sync_inventory_to_client();
     }
 
     count
